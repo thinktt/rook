@@ -36,3 +36,7 @@ snapshots remain at their recorded external paths. Main and this research checko
 are the only registered worktrees. See the handoff's cleanup receipt and
 [evidence guide](docs/evidence-layout.md). No benchmark or engine test was run
 for this documentation/administrative cleanup.
+
+Subsequent [storage compaction](experiments/multicore-feasibility/research-closeout/storage.md)
+keeps source/reports in place and moves expanded Cargo build products into one
+verified archive with exact restoration instructions. Research remains paused.

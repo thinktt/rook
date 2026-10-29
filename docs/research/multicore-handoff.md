@@ -212,6 +212,13 @@ untracked source) or the archived patch plus untracked files. Verify its origina
 source manifest. Do not blindly restore old Git administrative pointers or run
 historical recipes against their closed output directories.
 
+A subsequent user-authorized space reduction archives Cargo `target/` trees.
+Their exact contents remain recoverable, but those expanded paths are removed.
+Source and reports remain in place. See the
+[storage receipt and restore instructions](../../experiments/multicore-feasibility/research-closeout/storage.md)
+before resolving historical build-product paths; this supersedes only their
+immediate availability, not the original preservation audit.
+
 The previous long status is preserved verbatim in
 [STATUS-history-20261029.md](../../STATUS-history-20261029.md). Earlier serial work
 is indexed by [STATUS-history-20261020.md](../../STATUS-history-20261020.md),

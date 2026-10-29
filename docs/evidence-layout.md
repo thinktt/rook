@@ -69,3 +69,12 @@ backups, status/patches and before/after content verification are stored under
 See the [handoff](research/multicore-handoff.md) and
 [compact cleanup receipt](../experiments/multicore-feasibility/research-closeout/cleanup.json).
 No source, binary, profile or raw receipt was moved or discarded.
+
+## Subsequent workspace storage compaction
+
+At Toby's request, Cargo build directories were moved into a verified compressed
+archive, retaining exact historical executables without keeping expanded build
+products. Source, scripts, reports and evidence outside those directories stay
+in place. The preceding closeout remains the original preservation receipt;
+[storage cleanup and restoration](../experiments/multicore-feasibility/research-closeout/storage.md)
+records this later change and the paths that now require extraction.
