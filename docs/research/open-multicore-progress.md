@@ -63,6 +63,13 @@ environment binding; no timing or speed claim follows. Imp3 again holds all
 build/native/compiler work for its repaired independent timing window. Paired
 geometry remains source-only and unbuilt; no combined variant is selected.
 
+Before any BMI timing, select a separate direct private unsafe-function-pointer
+derivative to remove the observed safe-thunk call/return. Source50c81ffa changes
+only two v1 files and keeps the21 controls/arithmetic/feature guards unchanged.
+Parent review finds no source blocker; actual direct dispatch and no-copy code
+generation remain unverified. V1/39fc timing is unselected, and screen drafts
+remain blocked until direct admission and resource release.
+
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers
 compute independent color Activity/opposite-Shelter chains at actual FULL demand.

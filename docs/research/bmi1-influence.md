@@ -72,3 +72,13 @@ injection alone do not prove per-life configuration. Keep old/new common drift,
 CPU/RSS, all readiness sampling and the existing one-thread CPU/wall rejection
 guard. No new build/PGO/observer, benchmark row census, timing execution or
 source adoption is authorized while Imp3 holds the machine.
+
+Before any timing, select the [direct-pointer derivative](../../experiments/multicore-feasibility/bmi1-influence-direct/source-ready.json)
+(50c81ffa). Private unsafe function-pointer storage plus the same checked
+construction permits one documented unsafe invocation inside safe build,
+avoiding the observed safe-thunk CALL/RET. The exact two-file v1 delta leaves
+all arithmetic and21 controls literal; no public unsafe API or CPU-guard change.
+Parent source review finds no blocker. Direct compilation/lowering is UNRUN
+and must prove the predicted call removal and unchanged return ABI. Preserve
+v1/39fc and its admission; its timing is now unselected. Screen drafts remain
+unfrozen/blocked until direct admission and explicit image/preflight selection.
