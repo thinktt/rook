@@ -21,7 +21,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Parked Q lookahead policy | [Paired costs](experiments/multicore-feasibility/q-reply-lookahead-cost/report.md): raw existing-probe work47.034/75.461ns per proposed selection on35/43 before transport/producer costs; no worker built |
 | One-thread reliability | [Two-pass serial comparison](experiments/multicore-feasibility/one-thread-serial-repeat/report.md) passes all216 lives: overhead0.753%/0.497%, pooled0.625% wall/0.624% CPU; no universal bound |
 | Provisional four-thread option | `450e0bc5`/profile `eedd051f`: initial full54−1.632% versus CCC3; exact-image repeat−1.482%/−1.703%, pooled−1.593% at+31.191% CPU. Pooled39/54 faster;36 faster in both passes,11 slower in both,7 mixed. Same-image3 remains slower than CCC3. |
-| Current investigation | Local finite behavioral closure and exact research-source integration passed, without a new binary. Main/release remain separate. Further owner-path overlap is under source review; no new native lane selected. |
+| Current investigation | Fixed24-life paired regular12 cost study is frozen: preserved CCC3 versus checked450e4, whole-native wall/CPU/RSS, no new build. Lazy-color source prototype is held and unbuilt during measurement. Main/release remain separate. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
