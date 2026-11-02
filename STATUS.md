@@ -18,7 +18,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Latest completed observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
-| Current investigation | [Q entry Position borrow](experiments/multicore-feasibility/q-entry-position-borrow/report.md) removed the actual 160-byte entry copy and passed 51 test executions; preparing a matched generic screen, with no speed claim yet |
+| Current investigation | [Q entry Position borrow](experiments/multicore-feasibility/q-entry-position-borrow/report.md) removed the actual 160-byte entry copy and passed 51 test executions; the [fixed generic screen](experiments/multicore-feasibility/q-entry-position-borrow-screen/screen-plan.md) compares preserved one/three-thread builds over 60 lives, with no speed claim yet |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
