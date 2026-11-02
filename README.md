@@ -6,8 +6,8 @@ imp2-lead as a selective architectural adviser. The
 exact retained artifacts and restart obligations. Accepted main/release remains
 separate from this research branch.
 
-**This worktree is the deterministic multicore research branch.** The provisional
-fastest isolated three-thread image is `9287c579`, own profile `84c8606e`, with
+**This worktree is the deterministic multicore research branch.** The retained
+three-thread performance reference is `9287c579`, own profile `84c8606e`, with
 `--tt-prefetch` and both inventory hooks. Its
 [own-PGO 54-case comparison](experiments/multicore-feasibility/q-checker-handoff-own-pgo/report.md)
 totaled 57.475545s versus 57.731043s for the previous `2bf44cd3` image in
@@ -18,6 +18,13 @@ These are descriptive observations, not statistical significance evidence.
 The change reuses checking-piece identities at an existing Q reply-generation
 boundary. Its 60 focused checks and full54 replay checks passed; its own broader
 behavioral qualification is still open. It is a research option, not a release.
+
+A newer Q entry-borrow image, `cccfd4a0`/profile `3b1d574b`, measured
+57.606187s versus 57.665120s for 9287 in its
+[own-PGO/full54 comparison](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/report.md).
+That 0.102% difference is small and awaits an exact-image repeat before replacing
+the retained reference. Its generic compiler proof removes a 160-byte Q entry
+snapshot; that proof does not establish the cause of the PGO timing difference.
 
 The preserved `2bf44cd3` image averaged 58.136s versus 58.459s for c242 in
 two earlier [matched 54-case rounds](experiments/multicore-feasibility/tt-prefetch-repeat/report.md).

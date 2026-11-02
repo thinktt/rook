@@ -11,14 +11,15 @@ lessons, unresolved obligations and the exact point at which work stopped.
 
 | Current fact | Evidence |
 |---|---|
-| Provisional fastest research image | `9287c579`, own profile `84c8606e`, isolated source71, with `--tt-prefetch` and both inventory hooks |
+| Retained performance reference | `9287c579`, own profile `84c8606e`, isolated source71, with `--tt-prefetch` and both inventory hooks |
+| Latest candidate, repeat pending | Q entry-borrow `cccfd4a0`/profile `3b1d574b`: full54 **57.606187s** versus **57.665120s** for 9287, 0.102% lower, 30/54 cases faster; one observation per case |
 | Latest matched full54 repeat | Two-pass mean **57.598582s** versus **57.770969s** for previous `2bf44cd3`, 0.298% lower; both passes favor the new build, 40/54 pooled cases faster |
 | Retained comparisons | Prefetch `2bf44cd3`/profile `cd2261a8` and c242/profile `1a81bdac` remain preserved with their own local pre-gate evidence |
-| Fidelity scope | New checker image: 60 focused checks and full54 replay checks. Earlier images passed their own local regular12/session checks; the prefetch generic companion passed mandatory fixtures in default-one-thread mode. New-image broader qualification remains open. |
+| Fidelity scope | ccc: 51 focused executions, generic 60 and PGO 702 lives; 9287: own focused/full54/repeat checks. Earlier 2bf/c242 passed their own local regular12/session checks; prefetch generic companion passed mandatory fixtures at one thread. Qualification does not transfer. |
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
-| Latest completed observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
-| Current investigation | [Q entry-borrow generic screen](experiments/multicore-feasibility/q-entry-position-borrow-screen/screen-report.md) passed 60 lives; summed case medians improve 0.334% at one thread and 0.691% at three, with overlapping ranges. Its [own-PGO/full54 plan](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/plan.md) is frozen; 9287 remains the PGO leader pending results. |
+| Fourth-worker observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
+| Current investigation | All 702 lives and the [entry-borrow own-PGO/full54 audit](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/report.md) pass. Preparing a paired exact-image repeat of its small gain; paired existing-hit Q cost observer remains source-only. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
@@ -145,6 +146,15 @@ passed 60 lives/700 posts: summed case medians improve 0.334% at one thread and
 Exact generic `fa49d19c` is preserved for unchanged own-PGO/full54; current PGO
 leader9287 and all earlier baselines remain preserved. Qualification and adoption
 remain open.
+
+Its [own-PGO/full54 comparison](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/report.md)
+then passed all 324 training and 378 comparison lives. New1/2/3 measured
+0.125%/0.311%/0.102% lower search wall than matched 9287 configurations.
+New3 was 57.606187s versus 57.665120s, with 30/54 cases lower; new1 remained
+0.736% above accepted serial, while new3 used 2.501 times serial CPU for 16.524%
+less elapsed time. All six stages and the actual independent profile remerge
+passed. The new candidate's small gain awaits repeat; 9287 remains the retained
+reference, and neither image inherits earlier artifacts' qualification.
 
 The [unchecked-Q safety count](experiments/multicore-feasibility/q-early-safety-count/report.md)
 found 1,695 potentially avoidable probes against 265,279 additional safety
