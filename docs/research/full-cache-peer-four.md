@@ -85,3 +85,22 @@ test repairs and post-build metadata admission fixes are preserved in its
 [admission record](../../experiments/multicore-feasibility/full-cache-peer-four/admission-report.md).
 The later measurement has its own600s clock and ends its terminal audit at194.809s.
 No successful test, build or search was repeated to relabel the old attempt.
+
+
+## Own-PGO/full54 result: provisional four-thread option
+
+Exact use image450e0bc5 and joint profileeedd051f complete the unchanged-source
+[full54 comparison](../../experiments/multicore-feasibility/full-cache-peer-four-own-pgo/report.md).
+New4 totals56.227002s search versus CCC3 57.159565s (−1.632%,38/54 lower) and
+same-image3 57.471729s (−2.166%,47/54 lower). Whole-native CPU increases31.132% and
+30.423%, respectively. New1 remains0.735% above accepted serial; new3 loses48/54
+against CCC3, so preserve the old three-thread option. Case43 still loses132.102ms
+against CCC3;22 is worst relatively at+5.302%. These are one observation per case,
+not statistical confidence or adoption evidence.
+
+All872 native lives and both actual profile merges pass. The original saved
+auditor/pipeline fails its captured H10 housekeeping mask; corrected H8 saved
+reconciliation passes within2250.607/3600s without native/build/merge repeat.
+That failure remains explicit. Select only the exact-image mirrored full54 repeat
+of CCC3/new3/new4 (324 lives), with no source/profile retune. Broader behavioral
+qualification and external gate remain open.

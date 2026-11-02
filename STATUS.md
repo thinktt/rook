@@ -12,15 +12,16 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Current fact | Evidence |
 |---|---|
 | Retained performance reference | `9287c579`, own profile `84c8606e`, isolated source71, with `--tt-prefetch` and both inventory hooks |
-| Latest candidate, small repeated aggregate gain | Q entry-borrow `cccfd4a0`/profile `3b1d574b`: two-pass mean **57.386202s** versus **57.448183s** for 9287, 0.108% lower; pooled cases split 27/27 |
+| Latest three-thread option, small repeated aggregate gain | Q entry-borrow `cccfd4a0`/profile `3b1d574b`: two-pass mean **57.386202s** versus **57.448183s** for 9287, 0.108% lower; pooled cases split 27/27 |
 | Latest matched full54 repeat | Two-pass mean **57.598582s** versus **57.770969s** for previous `2bf44cd3`, 0.298% lower; both passes favor the new build, 40/54 pooled cases faster |
 | Retained comparisons | Prefetch `2bf44cd3`/profile `cd2261a8` and c242/profile `1a81bdac` remain preserved with their own local pre-gate evidence |
-| Fidelity scope | ccc: 51 focused executions, generic 60 and PGO 702 lives; 9287: own focused/full54/repeat checks. Earlier 2bf/c242 passed their own local regular12/session checks; prefetch generic companion passed mandatory fixtures at one thread. Qualification does not transfer. |
-| Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
+| Fidelity scope | 450e:38 focused executions, generic60+5 and PGO872 lives, corrected saved audit; repeat/behavioral qualification pending. ccc: 51 focused executions, generic 60 and PGO 702 lives; 9287: own focused/full54/repeat checks. Earlier 2bf/c242 passed their own local regular12/session checks; prefetch generic companion passed mandatory fixtures at one thread. Qualification does not transfer. |
+| Canonical research source | Practical two-thread checkpoint, **not** the isolated three-/four-thread options |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
-| Fourth-worker observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
+| Parked Q lookahead policy | [Paired costs](experiments/multicore-feasibility/q-reply-lookahead-cost/report.md): raw existing-probe work47.034/75.461ns per proposed selection on35/43 before transport/producer costs; no worker built |
 | One-thread reliability | [Two-pass serial comparison](experiments/multicore-feasibility/one-thread-serial-repeat/report.md) passes all216 lives: overhead0.753%/0.497%, pooled0.625% wall/0.624% CPU; no universal bound |
-| Current investigation | Preparing finite admission/execution of the [paired Q cost observer](experiments/multicore-feasibility/q-reply-lookahead-cost/plan.md), still uncompiled. Cache-peer4 remains a source-reviewed reserve. |
+| Provisional four-thread option | `450e0bc5`/profile `eedd051f`: full54 search56.227002s versus CCC3 57.159565s (−1.632%,38/54 faster),CPU+31.132%; same-image3 57.471729s (−2.166%,47/54 faster). Single observations; exact repeat pending. |
+| Current investigation | Preparing exact-image mirrored full54 repeat of CCC3/new3/new4 (324 fresh searches), with no build/training/source change. The paired Q-cost policy is measured/parked. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
@@ -218,3 +219,18 @@ after that deadline. The separate600s measurement job finishes its terminal audi
 at194.809s, with no tests/builds/repeats. An unchanged own-PGO/full54 lane is selected
 to price breadth and complete1/2/3/4 costs; no new source or timing has started.
 CCC remains the preserved latest research PGO option.
+
+
+The [unchanged cache-peer own-PGO/full54](experiments/multicore-feasibility/full-cache-peer-four-own-pgo/report.md)
+completes432 training lives, one canonical+actual byte-identical remerge, one use
+build and432 comparison+8 idle lives. Corrected saved audit49ef126c ends at2250.607s
+of the original3600s. The original pure-audit/pipeline exit1 stays failed: only its
+captured housekeeping namespace was corrected, without native/build/merge repeats.
+New4 is provisionally the best measured full54 elapsed option, with CPU3.318×
+accepted serial and16.946% lower search wall. Worst relative loss versus CCC3 is
+case22 +5.302%;43 has the largest absolute loss (+132.102ms). Its one-/two-/three-
+thread drift versus CCC is+0.214%/+0.119%/+0.546%. All eight idle windows observe
+0 ticks; new4 RSS peaks range19,448–68,984KiB,mean22,413.7KiB. Preserve450e/profile
+eedd and every predecessor; no repeat, behavioral qualification, external gate or
+adoption is implied. The [staged-Influence source reserve](docs/research/ordinary-fast-staged-influence.md)
+remains unimplemented; its historical count bound is not a current saving budget.

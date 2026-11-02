@@ -6,6 +6,19 @@ imp2-lead as a selective architectural adviser. The
 exact retained artifacts and restart obligations. Accepted main/release remains
 separate from this research branch.
 
+**New four-thread option, provisional.** Exact `450e0bc5`/profile `eedd051f`
+uses two color helpers and one authoritative pawn/cache helper. Its
+[own-PGO/full54 comparison](experiments/multicore-feasibility/full-cache-peer-four-own-pgo/report.md)
+measured **56.227002s versus57.159565s** for preserved CCC at three threads:
+1.632% lower search wall,31.132% more whole-native CPU,38/54 cases faster.
+It is2.166% lower than its same-image three-thread mode (47/54 faster).
+The same-image one-thread mode was0.735% above accepted serial. These are single
+observations, with case43 still regressing. Exact-image repeat is selected;
+no qualification or adoption follows. All872 native lives passed; the original
+saved-auditor CPU-mask failure remains recorded alongside the passing corrected
+read-only audit, with no native/merge repeat. The prior three-thread options below
+remain preserved and remain the reference for three-thread use.
+
 **This worktree is the deterministic multicore research branch.** The retained
 three-thread performance reference is `9287c579`, own profile `84c8606e`, with
 `--tt-prefetch` and both inventory hooks. Its
@@ -54,7 +67,7 @@ the previous a4ec image and all predecessors remain preserved.
 These are single observations, not confidence intervals. Broader exact-image
 behavioral qualification and adoption remain open.
 
-The isolated three-thread sources/images remain with their experiments; canonical branch
+The isolated three- and four-thread sources/images remain with their experiments; canonical branch
 source still preserves the [two-thread checkpoint](docs/research/deterministic-multicore-outcome.md)
 and its selected local behavioral evidence. Accepted serial release bytes below
 are unchanged. Historical KingWCR timings are not a matched comparison.
