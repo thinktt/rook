@@ -10,9 +10,11 @@ separate from this research branch.
 fastest isolated three-thread image is `9287c579`, own profile `84c8606e`, with
 `--tt-prefetch` and both inventory hooks. Its
 [own-PGO 54-case comparison](experiments/multicore-feasibility/q-checker-handoff-own-pgo/report.md)
-totaled **57.475545s** versus **57.731043s** for the previous `2bf44cd3` image
-in the same run: **0.443% lower**, with 31 of 54 cases faster. This is one
-observation per case, and case07 supplies about 46% of the aggregate difference.
+totaled 57.475545s versus 57.731043s for the previous `2bf44cd3` image in
+the same run. Two subsequent [exact-image repeat passes](experiments/multicore-feasibility/q-checker-handoff-repeat/report.md)
+averaged **57.598582s versus 57.770969s**, **0.298% lower**. Each pass favored
+the new image; 40 of 54 pooled cases were faster, with 24 faster in both passes.
+These are descriptive observations, not statistical significance evidence.
 The change reuses checking-piece identities at an existing Q reply-generation
 boundary. Its 60 focused checks and full54 replay checks passed; its own broader
 behavioral qualification is still open. It is a research option, not a release.

@@ -12,13 +12,13 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Current fact | Evidence |
 |---|---|
 | Provisional fastest research image | `9287c579`, own profile `84c8606e`, isolated source71, with `--tt-prefetch` and both inventory hooks |
-| Latest matched full54 | **57.475545s** versus **57.731043s** for previous `2bf44cd3`, 0.443% lower; one observation per case, 31/54 faster |
+| Latest matched full54 repeat | Two-pass mean **57.598582s** versus **57.770969s** for previous `2bf44cd3`, 0.298% lower; both passes favor the new build, 40/54 pooled cases faster |
 | Retained comparisons | Prefetch `2bf44cd3`/profile `cd2261a8` and c242/profile `1a81bdac` remain preserved with their own local pre-gate evidence |
 | Fidelity scope | New checker image: 60 focused checks and full54 replay checks. Earlier images passed their own local regular12/session checks; the prefetch generic companion passed mandatory fixtures in default-one-thread mode. New-image broader qualification remains open. |
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
-| Latest completed lane | [Checker own-PGO/full54](experiments/multicore-feasibility/q-checker-handoff-own-pgo/report.md): all 324 training and 540 comparison lives passed the saved-data audit |
-| Next direction | [Exact-image mirrored repeat](experiments/multicore-feasibility/q-checker-handoff-repeat/plan.md), then a bounded [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/plan.md) as a fourth-helper opportunity filter; no worker built |
+| Latest completed lane | [Exact-image mirrored repeat](experiments/multicore-feasibility/q-checker-handoff-repeat/report.md): all 216 replays and the saved-data audit passed; no rebuild or retraining |
+| Next direction | Bounded [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/plan.md) as a fourth-helper opportunity filter; no worker built |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
@@ -115,6 +115,13 @@ provisional measured leader; the better-qualified previous image stays preserved
 Against accepted serial in this window, new3 reduces search elapsed time 15.566%
 while using 2.530 times whole-native CPU. No qualification, main adoption or
 release follows from this result.
+
+The following [two-pass exact-image repeat](experiments/multicore-feasibility/q-checker-handoff-repeat/report.md)
+measured 0.334% and 0.263% lower search wall, with all 216 replays passing.
+Its mean full54 is 57.598582s versus 57.770969s; pooled CPU is 0.295% lower.
+Forty pooled cases improve, while 24 improve in both passes. These fixed mirrored
+observations support retaining the candidate provisionally without a significance
+or general-speed claim; its own broader behavioral qualification is still open.
 
 The [unchecked-Q safety count](experiments/multicore-feasibility/q-early-safety-count/report.md)
 found 1,695 potentially avoidable probes against 265,279 additional safety
