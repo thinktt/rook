@@ -22,8 +22,10 @@ behavioral qualification is still open. It is a research option, not a release.
 A newer Q entry-borrow image, `cccfd4a0`/profile `3b1d574b`, measured
 57.606187s versus 57.665120s for 9287 in its
 [own-PGO/full54 comparison](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/report.md).
-That 0.102% difference is small and awaits an exact-image repeat before replacing
-the retained reference. Its generic compiler proof removes a 160-byte Q entry
+Two subsequent [exact-image passes](experiments/multicore-feasibility/q-entry-position-borrow-repeat/report.md)
+averaged 57.386202s versus 57.448183s, a small 0.108% reduction, with pooled
+cases split 27 faster/27 slower. Preserve both options and the established
+reference; this is a limited aggregate gain. Its generic compiler proof removes a 160-byte Q entry
 snapshot; that proof does not establish the cause of the PGO timing difference.
 
 The preserved `2bf44cd3` image averaged 58.136s versus 58.459s for c242 in

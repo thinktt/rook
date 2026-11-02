@@ -12,14 +12,14 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Current fact | Evidence |
 |---|---|
 | Retained performance reference | `9287c579`, own profile `84c8606e`, isolated source71, with `--tt-prefetch` and both inventory hooks |
-| Latest candidate, repeat pending | Q entry-borrow `cccfd4a0`/profile `3b1d574b`: full54 **57.606187s** versus **57.665120s** for 9287, 0.102% lower, 30/54 cases faster; one observation per case |
+| Latest candidate, small repeated aggregate gain | Q entry-borrow `cccfd4a0`/profile `3b1d574b`: two-pass mean **57.386202s** versus **57.448183s** for 9287, 0.108% lower; pooled cases split 27/27 |
 | Latest matched full54 repeat | Two-pass mean **57.598582s** versus **57.770969s** for previous `2bf44cd3`, 0.298% lower; both passes favor the new build, 40/54 pooled cases faster |
 | Retained comparisons | Prefetch `2bf44cd3`/profile `cd2261a8` and c242/profile `1a81bdac` remain preserved with their own local pre-gate evidence |
 | Fidelity scope | ccc: 51 focused executions, generic 60 and PGO 702 lives; 9287: own focused/full54/repeat checks. Earlier 2bf/c242 passed their own local regular12/session checks; prefetch generic companion passed mandatory fixtures at one thread. Qualification does not transfer. |
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Fourth-worker observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
-| Current investigation | All 702 lives and the [entry-borrow own-PGO/full54 audit](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/report.md) pass. Its [paired exact-image repeat](experiments/multicore-feasibility/q-entry-position-borrow-repeat/plan.md) is frozen; the [paired Q cost observer](experiments/multicore-feasibility/q-reply-lookahead-cost/plan.md) is source-ready but uncompiled. |
+| Current investigation | Entry-borrow PGO702 and [repeat216](experiments/multicore-feasibility/q-entry-position-borrow-repeat/report.md) pass. Preparing one-thread/accepted-serial repeats to assess overhead reliability; [paired Q cost observer](experiments/multicore-feasibility/q-reply-lookahead-cost/plan.md) remains source-ready/uncompiled. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
@@ -153,8 +153,12 @@ then passed all 324 training and 378 comparison lives. New1/2/3 measured
 New3 was 57.606187s versus 57.665120s, with 30/54 cases lower; new1 remained
 0.736% above accepted serial, while new3 used 2.501 times serial CPU for 16.524%
 less elapsed time. All six stages and the actual independent profile remerge
-passed. The new candidate's small gain awaits repeat; 9287 remains the retained
-reference, and neither image inherits earlier artifacts' qualification.
+passed. The [two-pass repeat](experiments/multicore-feasibility/q-entry-position-borrow-repeat/report.md)
+then measured 0.147% and 0.069% lower totals, with all 216 replays and audits
+passing. Pooled cases split 27/27 and 33 cases change direction between passes;
+retain the small aggregate gain without a broad-win claim. Neither image inherits
+earlier artifacts' qualification. Main-session model capacity ended automation at
+07:11:44 UTC after the experiment completed; Toby resumed the goal afterward.
 
 The [unchecked-Q safety count](experiments/multicore-feasibility/q-early-safety-count/report.md)
 found 1,695 potentially avoidable probes against 265,279 additional safety
