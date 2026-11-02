@@ -22,7 +22,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | One-thread reliability | [Two-pass serial comparison](experiments/multicore-feasibility/one-thread-serial-repeat/report.md) passes all216 lives: overhead0.753%/0.497%, pooled0.625% wall/0.624% CPU; no universal bound |
 | Provisional four-thread option | `450e0bc5`/profile `eedd051f`: initial full54−1.632% versus CCC3; exact-image repeat−1.482%/−1.703%, pooled−1.593% at+31.191% CPU. Pooled39/54 faster;36 faster in both passes,11 slower in both,7 mixed. Same-image3 remains slower than CCC3. |
 | Paired12-game cost | Exact450e4/CCC3 whole-native wall564.645295/569.851016s (−0.914%),CPU+32.106%,10/12 faster; Switching effectively flat. All24 lives/1264searches/11602posts pass; separate from54 search endpoints and earlier qualification. |
-| Current investigation | Game-cost study closed; lazy-color source prototype resumes source-only, unbuilt. Main/release remain separate; no new native lane selected. |
+| Current investigation | Isolated lazy-color source77 passes332default+8feature tests (1normalignored), genericbuild644a and staticlowering. Common extraction adds real calls/copies; one matched generic timing screen is selected, not yet run. Canonical75/main/release remain unchanged. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is

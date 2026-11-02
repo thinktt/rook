@@ -1,7 +1,13 @@
 # Ordinary FAST-only staged Influence: source/evidence reserve
 
-No implementation, counter, build, profile or engine run is selected here. This
-read-only assessment is disjoint from the frozen cache-peer own-PGO campaign.
+The isolated source77 prototype now passes its
+[first compile/test/generic admission](../../experiments/multicore-feasibility/lazy-color-influence-admission/report.md):
+332 default plus8 feature passes, one normal ignored test, and generic644a.
+Actual enabled tests omit one row in the conditional FAST witness and preserve
+work/state in18 ON/OFF search pairs. No timing has run. Lowering adds real
+common-path calls/copies, so one unchanged matched generic screen is selected;
+canonical75 and checked450e remain untouched. The earlier source/evidence
+assessment below is historical rationale, not measured acceleration.
 
 The preferred reserve is now lazy **whole-color rows**, rather than per-byte
 plane gathers. Extract the native per-color fill into shared code; build the
@@ -12,7 +18,7 @@ intermediate row allocation or duplicate producer. Any attacked own nonking
 piece still demands the own row even if its relation is favorable. Only a
 successful FAST exit with no such support query removes producer work; failed
 or both-row trials pay added guards/layout costs. Enemy-first order can also
-change locality. No implementation or native lane is selected yet.
+change locality. The selected prototype follows this whole-row design.
 [Concrete refinement](/home/legolas/agent-memos/imp2-lazy-color-influence-design-20261102.md).
 The earlier per-byte alternative and historical bounds below remain context,
 not the selected prototype design or a saving forecast.
