@@ -60,7 +60,7 @@ pub struct ProbeResult {
 }
 
 #[derive(Clone, Copy, Default)]
-#[cfg_attr(feature = "branch-transactions", derive(Debug, PartialEq, Eq))]
+#[cfg_attr(any(test, feature = "branch-transactions"), derive(Debug, PartialEq, Eq))]
 #[repr(C)]
 struct Record {
     identity: u32,
@@ -140,7 +140,7 @@ impl Record {
 }
 
 #[derive(Clone, Copy, Default)]
-#[cfg_attr(feature = "branch-transactions", derive(Debug, PartialEq, Eq))]
+#[cfg_attr(any(test, feature = "branch-transactions"), derive(Debug, PartialEq, Eq))]
 #[repr(C)]
 struct Group {
     records: [Record; 4],
@@ -201,6 +201,42 @@ impl RememberedTable {
             | if position.side == Color::White { 16 } else { 0 };
         let key = position.primary ^ ((ep * 256) | (flags * 65536));
         key as usize % self.groups.len()
+    }
+
+    // Byte offsets only: no raw table address is returned or stored anywhere.
+    fn prefetch_offsets(&self, group: usize) -> Option<[usize; 2]> {
+        if group >= self.groups.len() { return None; }
+        let first = group.checked_mul(std::mem::size_of::<Group>())?;
+        Some([first, first.checked_add(std::mem::size_of::<Group>() - 1)?])
+    }
+
+    /// Owner-only read hints for the actual child group, never a logical load.
+    /// The temporary shared borrow ends before recursive mutable TT access.
+    pub(crate) fn prefetch_position(&self, position: &Position) -> bool {
+        #[cfg(all(target_arch = "x86_64", not(feature = "branch-transactions")))]
+        {
+            let group = self.group_for(position);
+            let Some([first, last]) = self.prefetch_offsets(group) else { return false; };
+            let base = self.groups.as_ptr().cast::<u8>();
+            // SAFETY: the live Vec owns groups.len() initialized 48-byte groups.
+            // Both offsets are inside the selected group. No reference/load is
+            // made from either address, and neither address escapes this call.
+            // x86-64's baseline includes SSE. These are read-prefetch hints, not
+            // prefetch-for-write, synchronization, or a table-value observation.
+            unsafe {
+                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                _mm_prefetch::<_MM_HINT_T0>(base.add(first).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(base.add(last).cast::<i8>());
+            }
+            true
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "branch-transactions"))]
+        { let _ = position; false }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tt_prefetch_test_state(&self) -> impl PartialEq + std::fmt::Debug {
+        (self.generation, self.groups.iter().map(|g| g.records).collect::<Vec<_>>())
     }
 
     pub fn store(&mut self, store: Store) {
@@ -302,6 +338,28 @@ fn largest_prime(limit: usize) -> Option<usize> {
         candidate -= 2;
     }
     Some(2)
+}
+
+#[cfg(test)]
+mod tt_prefetch_tests {
+    use super::*;
+
+    #[test]
+    fn tt_prefetch_offsets_cover_only_live_group_endpoints_and_never_mutate_records() {
+        let mut table = RememberedTable::with_groups(3);
+        for index in 0..3 {
+            assert_eq!(table.prefetch_offsets(index), Some([48*index, 48*index+47]));
+            table.store(Store { query: Query { group:index, identity:index as u32+7,
+                ply:1, target:4, lower:-10, upper:10 }, score:5, move_hint:None,
+                quiet_mate_checked:false, mark_depth:true });
+        }
+        assert_eq!(table.prefetch_offsets(3), None);
+        assert_eq!(table.prefetch_offsets(usize::MAX), None);
+        let saved = table.tt_prefetch_test_state();
+        let position = Position::from_fen("7k/8/8/8/8/8/8/7K w - - 0 1").unwrap();
+        assert_eq!(table.prefetch_position(&position), cfg!(all(target_arch="x86_64", not(feature="branch-transactions"))));
+        assert_eq!(table.tt_prefetch_test_state(), saved);
+    }
 }
 
 fn is_prime(value: usize) -> bool {

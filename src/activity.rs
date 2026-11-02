@@ -14,6 +14,14 @@ pub struct Activity {
     pub relation_queries: u64,
 }
 
+/// One attacker's mobility and its pressure against the opposite king.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SideActivity {
+    pub piece: i32,
+    pub pressure: i32,
+    pub relation_queries: u64,
+}
+
 const DESTINATION_VALUE: [[u8; 8]; 8] = [
     [6, 7, 8, 8, 8, 8, 7, 6],
     [6, 7, 8, 8, 8, 8, 7, 6],
@@ -154,6 +162,58 @@ pub fn compute(
         ],
         weighted: weighted(pieces, material_score, weights, phase),
         relation_queries,
+    }
+}
+
+/// The original color traversal, with fresh private marks. Only this attacker's
+/// mark row is written or read, so the opposite side needs no intermediate data.
+pub(crate) fn compute_side(
+    position: &Position,
+    influence: &Influence,
+    attacker: Color,
+) -> SideActivity {
+    let phase = position.phase();
+    let values = &DESTINATION_VALUES[attacker.index()];
+    let mut marks = [[0u8; 64]; 2];
+    let mut raw_score = 0i64;
+    let mut relation_queries = 0;
+    accumulate_kind::<1>(
+        position, influence, attacker, values, &mut marks, phase.endgame,
+        &mut raw_score, &mut relation_queries,
+    );
+    accumulate_kind::<2>(
+        position, influence, attacker, values, &mut marks, phase.endgame,
+        &mut raw_score, &mut relation_queries,
+    );
+    accumulate_kind::<3>(
+        position, influence, attacker, values, &mut marks, phase.endgame,
+        &mut raw_score, &mut relation_queries,
+    );
+    accumulate_kind::<4>(
+        position, influence, attacker, values, &mut marks, phase.endgame,
+        &mut raw_score, &mut relation_queries,
+    );
+    SideActivity {
+        piece: (276 * raw_score + 128).div_euclid(256) as i32,
+        pressure: king_pressure(position, attacker.opponent(), &marks),
+        relation_queries,
+    }
+}
+
+/// Inputs are indexed by attacker; the public pressure array is by defender.
+pub(crate) fn combine_sides(
+    sides: [SideActivity; 2],
+    material_score: i32,
+    weights: [i32; 2],
+    phase: Phase,
+) -> Activity {
+    debug_assert!(weights.iter().all(|w| (0..=10_240).contains(w)));
+    let pieces = [sides[0].piece, sides[1].piece];
+    Activity {
+        pieces,
+        pressure: [sides[1].pressure, sides[0].pressure],
+        weighted: weighted(pieces, material_score, weights, phase),
+        relation_queries: sides[0].relation_queries + sides[1].relation_queries,
     }
 }
 
@@ -784,6 +844,95 @@ mod tests {
             weighted([17, -39], -100_000, [10_240, 9173], phase),
             weighted([17, -39], -256, [10_240, 9173], phase)
         );
+    }
+
+    #[test]
+    fn side_partitions_match_original_across_weights_and_supplied_maps() {
+        for placement in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
+            "r3k2r/pp1n1p2/2b1q1p1/3pP3/2BN1P2/1Q3N2/PP4PP/R3K2R",
+            "7k/8/8/3B4/2RRQ3/3B4/8/K7",
+            "7k/8/3n4/2B5/3R4/8/8/K7",
+            "7k/8/8/8/8/8/8/K6R",
+            "7k/8/8/8/8/8/8/K7",
+        ] {
+            let pos = position(placement);
+            for map in [
+                Influence::build(&pos),
+                empty_influence(),
+                Influence { profiles: [[255; 64], [0; 64]] },
+            ] {
+                let before = pos;
+                let map_before = map;
+                // Either color may complete first. Input array ownership stays
+                // by attacker rather than completion order.
+                let black = compute_side(&pos, &map, Color::Black);
+                let white = compute_side(&pos, &map, Color::White);
+                for material in [-100_000, -256, -1, 0, 217, 100_000] {
+                    for weights in [
+                        [1024, 1024], [10_240, 8192], [17, 9173],
+                        [0, 0], [0, 10_240], [10_240, 0],
+                    ] {
+                        assert_eq!(
+                            combine_sides([white, black], material, weights, pos.phase()),
+                            compute(&pos, &map, material, weights),
+                            "{placement}, material={material}, weights={weights:?}",
+                        );
+                    }
+                }
+                assert_eq!(pos, before);
+                assert_eq!(map, map_before);
+            }
+        }
+    }
+
+    #[test]
+    fn side_partitions_map_attacker_pressure_to_opposite_defender() {
+        let pos = position("7k/8/8/8/8/8/8/K6R");
+        let map = Influence::build(&pos);
+        let white = compute_side(&pos, &map, Color::White);
+        let black = compute_side(&pos, &map, Color::Black);
+        assert!(white.pressure > 0);
+        assert_eq!((black.piece, black.pressure, black.relation_queries), (0, 0, 0));
+        let result = combine_sides([white, black], 0, [0, 0], pos.phase());
+        assert_eq!(result.pressure, [0, white.pressure]);
+        assert_eq!(result.pieces[0], white.piece);
+        assert_eq!(result.weighted, 0);
+        assert_eq!(result, compute(&pos, &map, 0, [0, 0]));
+    }
+
+    #[test]
+    fn side_partitions_preserve_group_chronology_and_fresh_call_state() {
+        let original = position(
+            "r3k2r/pp1n1p2/2b1q1p1/3pP3/2BN1P2/1Q3N2/PP4PP/R3K2R",
+        );
+        let mut reordered = original;
+        for color in [Color::White, Color::Black] {
+            let mut first = 0;
+            for kind in PieceKind::ALL {
+                let end = first + reordered.counts[color.index()][kind.index()] as usize;
+                reordered.squares[color.index()][first..end].reverse();
+                first = end;
+            }
+        }
+        reordered.validate().unwrap();
+        assert_ne!(original.squares, reordered.squares);
+        let contrary = Influence { profiles: [[255; 64], [0; 64]] };
+        let mut saw_relation_work = false;
+        for pos in [original, reordered, original] {
+            for map in [Influence::build(&pos), contrary, empty_influence()] {
+                let white = compute_side(&pos, &map, Color::White);
+                // Interleave an unrelated placement/map before the other color.
+                let unrelated = position("7k/8/8/8/8/8/8/K6R");
+                let _ = compute_side(&unrelated, &contrary, Color::Black);
+                let black = compute_side(&pos, &map, Color::Black);
+                let result = combine_sides([white, black], -217, [9173, 101], pos.phase());
+                assert_eq!(result, compute(&pos, &map, -217, [9173, 101]));
+                saw_relation_work |= result.relation_queries != 0;
+                assert_eq!(compute_side(&pos, &map, Color::White), white);
+            }
+        }
+        assert!(saw_relation_work);
     }
 
     #[test]

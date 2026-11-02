@@ -222,20 +222,20 @@ fn budgets_preserve_full_identity_collision_and_fresh_cache_bypass() {
     let (mut serial, mut worker) = evaluators::<true>(&first);
     let node = Node::root(first, &serial.root);
     assert!(!compare(&mut serial, &mut worker, node, &first_map, false, false).details.pawn_entry_reused);
-    let retained = serial.pawns.select(&first, &first_map).structure;
-    assert_eq!(worker.pawns.select(&first, &first_map).structure, retained);
+    let retained = serial.pawns.as_mut().unwrap().select(&first, &first_map).structure;
+    assert_eq!(worker.pawns.as_mut().unwrap().select(&first, &first_map).structure, retained);
     assert_ne!(retained, pawn_structure::fresh(&collision, &collision_map, [1024; 2]));
     let node = Node::root(collision, &serial.root);
     assert!(compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
     compare(&mut serial, &mut worker, node, &collision_map, false, true);
     assert!(compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
-    assert_eq!(serial.pawns.select(&collision, &collision_map).structure, retained);
-    assert_eq!(worker.pawns.select(&collision, &collision_map).structure, retained);
+    assert_eq!(serial.pawns.as_mut().unwrap().select(&collision, &collision_map).structure, retained);
+    assert_eq!(worker.pawns.as_mut().unwrap().select(&collision, &collision_map).structure, retained);
     serial.begin_search(&collision);
     worker.begin_search(&collision);
     let node = Node::root(collision, &serial.root);
     assert!(!compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
-    assert_eq!(worker.pawns.select(&collision, &collision_map).structure,
+    assert_eq!(worker.pawns.as_mut().unwrap().select(&collision, &collision_map).structure,
         pawn_structure::fresh(&collision, &collision_map, [1024; 2]));
 }
 
@@ -314,7 +314,7 @@ fn persistent_worker_crosses_repeated_search_stop_retry_and_budget_changes() {
     }
     assert!(worker.evaluator.set_threads(0).is_err());
     worker.evaluator.set_threads(3).unwrap();
-    assert_eq!((worker.requested_threads(),worker.configured_threads()),(3,2));
+    assert_eq!((worker.requested_threads(),worker.configured_threads()),(3,3));
     assert_search_equal(&completed_pair(&mut serial, &mut worker, position), &baseline);
     worker.evaluator.set_threads(1).unwrap();
     assert_search_equal(&completed_pair(&mut serial, &mut worker, position), &baseline);
@@ -355,17 +355,19 @@ fn search_and_session_expose_requested_and_configured_budgets() {
     assert_eq!((search.requested_threads(),search.configured_threads()),(1,1));
     search.set_threads(3).unwrap();
     let (mut search,_)=search.map_host(crate::host::NoHost);
-    assert_eq!((search.requested_threads(),search.configured_threads()),(3,2));
+    assert_eq!((search.requested_threads(),search.configured_threads()),(3,3));
     assert!(search.set_threads(0).is_err());
-    assert_eq!((search.requested_threads(),search.configured_threads()),(3,2));
+    assert_eq!((search.requested_threads(),search.configured_threads()),(3,3));
     search.set_threads(1).unwrap();
     assert_eq!((search.requested_threads(),search.configured_threads()),(1,1));
     let mut session=crate::session::Session::<false>::default();
     assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(1,1));
-    session.set_threads(usize::MAX).unwrap();
-    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(usize::MAX,2));
+    let maximum = if cfg!(feature = "branch-transactions") { 3 } else { usize::MAX };
+    let cap = if cfg!(feature = "branch-transactions") { 3 } else { 4 };
+    session.set_threads(maximum).unwrap();
+    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(maximum,cap));
     assert!(session.set_threads(0).is_err());
-    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(usize::MAX,2));
+    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(maximum,cap));
     session.set_threads(1).unwrap();
     assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(1,1));
 }
@@ -394,7 +396,7 @@ fn affinity_cap_queries_before_mutation_and_preserves_active_cache_on_failure() 
     let map=Influence::build(&collision);
     let node=Node::root(collision,&serial.root);
     assert!(compare(&mut serial,&mut worker,node,&map,false,false).details.pawn_entry_reused);
-    for (requested,allowed,configured) in [(8,1,1),(usize::MAX,2,2),(2,1,1),(3,4,2)] {
+    for (requested,allowed,configured) in [(8,1,1),(usize::MAX,2,2),(2,1,1),(3,4,3)] {
         let before=worker.stats;
         worker.set_threads_with_affinity(requested,||Ok(allowed)).unwrap();
         assert_eq!((worker.requested_threads(),worker.configured_threads()),(requested,configured));

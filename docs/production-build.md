@@ -1,4 +1,34 @@
-# Current local production candidate
+# Research source and preserved serial release builds
+
+This research branch now contains the exact75-input cache-peer source03,
+[verified against its frozen source map](../experiments/multicore-feasibility/cache-peer-research-integration/README.md).
+Default execution remains one thread; opt-in thread budgets are capped at four
+and by permitted affinity. The measured four-thread configuration enables both
+inventory hooks and TT prefetch. No new build occurred during integration.
+
+The checked research artifacts remain:
+
+| Item | Exact identity and location |
+|---|---|
+| Ordinary PGO image | `450e0bc5097c55a685b5e6dc37bee66a075877279c35a1b165798a0ce36c4d87`, `/home/legolas/rook2-experiments/full-cache-peer-four-own-pgo-20261102-01/rook2-pgo` |
+| Own merged profile | `eedd051f3cda8bb01689e3d8da43cc8cd8f492bbb9f754db17ce2567dd464705`, same root's `training/merged.profdata` |
+| Default1 diagnostic companion | `c42d8a706cfd27aabee0964b20d4336bb6e14b838ad6719c440dd7f64991b0e4`, `/home/legolas/rook2-experiments/full-cache-peer-four-behavior-20261102-01/mandatory/diagnostic-target/x86_64-unknown-linux-gnu/release/rook2-diag` |
+
+The [own-PGO recipe and receipt](../experiments/multicore-feasibility/full-cache-peer-four-own-pgo/report.md)
+bind joint eight-mode432-life training, actual independent profile remerge,
+source and compiler flags. Default Cargo or release-builder invocations do not
+select or reproduce450e automatically. A canonical-path build is a new artifact
+requiring its own identity and validation. Preserve450e/eedd and the faster CCC
+three-thread option separately. The [behavior report](../experiments/multicore-feasibility/full-cache-peer-four-behavior/report.md)
+distinguishes exactmode4 regular12 from the separate default1 mandatory companion;
+external acceptance and production/performance qualification remain open.
+
+The remaining sections preserve the serial release recipe and historical
+artifacts. Those commands apply to the corresponding serial-source checkout,
+not this research source. Do not combine the old serial profile with the new
+engine or infer that the separate release pipeline now produces450e.
+
+## Preserved serial candidate
 
 The [release builder](../build/linux-builder/README.md) now uses pinned Debian
 Rust and produces dynamic/static glibc main engines and diagnostics. Its dynamic

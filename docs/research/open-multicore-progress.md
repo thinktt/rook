@@ -17,8 +17,8 @@ default1 diagnostic companion passes7,673 mandatory cases; these scopes remain
 separate. The initial wire-launch permission error and same-clock metadata-only
 continuation are preserved in the
 [behavior report](../../experiments/multicore-feasibility/full-cache-peer-four-behavior/report.md).
-Exact source03 integration into the research worktree is selected, preserving
-default1/opt-in flags and the qualified ELF as a separate artifact. Main/release
+Exact75-input source03 integration into the research worktree is complete,
+preserving default1/opt-in flags and the checked ELF as a separate artifact. Main/release
 are unchanged; external acceptance and production/performance qualification remain open.
 
 The historical three-thread architecture below remains the foundation. One coordinator preserves

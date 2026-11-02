@@ -517,6 +517,21 @@ pub(crate) struct Predecessor<'a> {
 }
 
 impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
+    /// Only the MAIN actual-child site calls this. The authoritative modulo is
+    /// deliberately repeated by ordinary entry; no speculative child is made.
+    fn prefetch_main_child(&mut self, child: &Position, depth: i32, ply: usize) {
+        if !self.tt_prefetch || policy::quiescence_handoff(depth, ply, self.config.maximum_depth) {
+            return;
+        }
+        if let Some(table) = &self.remembered {
+            let issued = table.prefetch_position(child);
+            #[cfg(test)]
+            if issued { self.tt_prefetch_test_calls += 1; }
+            #[cfg(not(test))]
+            let _ = issued;
+        }
+    }
+
     pub fn run_iterations(
         &mut self,
         position: Position,
@@ -552,17 +567,12 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         completed: u8, limits: Limits, seed: u32, randomness: u32,
         observe_raw: F,
     ) -> Result<Outcome, Error> {
-        let worker_scope = self.evaluator.full_worker_scope();
-        self.clear_geometry_permission();
-        let result = self.run_iterations_body::<SEEDED, F>(
+        self.run_iterations_activated::<SEEDED, F>(
             position, history, completed, limits, seed, randomness, observe_raw,
-        );
-        self.clear_geometry_permission();
-        crate::evaluator::Evaluator::<DIAGNOSTICS>::finish_full_worker_scope(worker_scope);
-        result
+        )
     }
 
-    fn run_iterations_body<const SEEDED: bool, F: FnMut(i32)>(
+    pub(crate) fn run_iterations_body<const SEEDED: bool, F: FnMut(i32)>(
         &mut self, position: Position, history: &mut SearchHistory,
         completed: u8, limits: Limits, seed: u32, randomness: u32,
         mut observe_raw: F,
@@ -811,7 +821,11 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
             }
         }
         let map = self.evaluator.ensure_influence_for_search(&position, &mut scratch, coherent_geometry);
-        let evaluation = self.evaluator.full(node, map, checked);
+        let (evaluation, inventory_prepared) = self.evaluator.full_ordinary_inventory(
+            node, map, checked, coherent_geometry, &mut self.candidates[p],
+        );
+        #[cfg(test)]
+        owner_inventory_tests::record(p, false, inventory_prepared, &self.candidates[p], self.evaluator.stats.full);
         if DIAGNOSTICS {
             self.stats.late_endgame_evaluations += u64::from(evaluation.late_endgame_applied);
         }
@@ -864,7 +878,11 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
             }
         }
 
-        movegen::generate_legal(&position, &mut self.candidates[p]);
+        if !inventory_prepared {
+            movegen::generate_legal(&position, &mut self.candidates[p]);
+        }
+        #[cfg(test)]
+        owner_inventory_tests::record(p, true, inventory_prepared, &self.candidates[p], self.evaluator.stats.full);
         let count = self.candidates[p].len;
         if DIAGNOSTICS {
             self.stats.generated += count as u64;
@@ -1025,6 +1043,7 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                 estimate.unwrap()
             } else {
                 let mut child = node.child(&self.evaluator.root, movement);
+                self.prefetch_main_child(&child.position, depth, p + 1);
                 let inherited = child.retained;
                 let predecessor = Predecessor {
                     movement: Some(movement),
@@ -1226,3 +1245,11 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
 #[cfg(test)]
 #[path = "ordinary/first_main_tests.rs"]
 mod first_main_tests;
+
+#[cfg(test)]
+#[path = "ordinary/tt_prefetch_tests.rs"]
+mod tt_prefetch_tests;
+
+#[cfg(test)]
+#[path = "ordinary/owner_inventory_tests.rs"]
+mod owner_inventory_tests;

@@ -14,11 +14,11 @@ fn queued_children_preserve_native_sequence_and_all_counted_work() {
             s.evaluator.parameters.opponent=[95,104,120,110,98,0,115,80,125,105,90];
         }
         b.evaluator.set_child_preparation_budget(2).unwrap();
-        let mut ha=SearchHistory::new(&position);let mut hb=ha.clone();
+        let mut ha=SearchHistory::new(&position);let mut hb=SearchHistory::new(&position);
         let x=a.run_seeded_iterations(position,&mut ha,4,Limits::default(),123,31, |_|{}).unwrap();
         let y=b.run_seeded_iterations(position,&mut hb,4,Limits::default(),123,31, |_|{}).unwrap();
         assert_eq!((x.score,x.pv,x.work,x.stats,x.evaluations),(y.score,y.pv,y.work,y.stats,y.evaluations));
-        assert_eq!(ha,hb);
+        assert_eq!(ha.child_preparation_test_snapshot(),hb.child_preparation_test_snapshot());
         assert_eq!(a.stats,b.stats);
         #[cfg(feature="branch-transactions")]
         assert!(a.research_eq(&b));

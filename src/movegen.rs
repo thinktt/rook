@@ -233,8 +233,32 @@ pub(crate) fn check_routes_bits(
     by: Color,
     moved_to: Square,
 ) -> (bool, bool) {
+    projected_checkers_bits(projected, king, by).flags(moved_to)
+}
+
+/// Exact capped identities for one projected child only. Private fields and a
+/// query-only constructor retain both identities even when Q's special
+/// direct-plus-discovered Boolean is false. No persistent position/search state.
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectedCheckers {
+    squares: [Square; 2],
+    len: u8,
+}
+impl ProjectedCheckers {
+    pub(crate) fn flags(self, moved_to: Square) -> (bool, bool) {
+        (self.len != 0, self.len == 2 && self.squares.contains(&moved_to))
+    }
+    #[cfg(test)]
+    pub(crate) fn identities(self) -> ([Square; 2], usize) {
+        (self.squares, self.len as usize)
+    }
+}
+
+pub(crate) fn projected_checkers_bits(
+    projected: &crate::attacks::AttackBits, king: Square, by: Color,
+) -> ProjectedCheckers {
     let (squares, len) = projected.ordered_attackers::<2>(king, by);
-    (len != 0, len == 2 && squares.contains(&moved_to))
+    ProjectedCheckers { squares, len: len as u8 }
 }
 
 #[cfg(test)]
@@ -632,23 +656,45 @@ fn single_check_pawn_prefix(
 /// Complete legal root/non-root base order, including search-specific prefixes.
 /// This does not apply ordinary learned/hash/capture ranking.
 pub fn generate_legal(position: &Position, list: &mut MoveList) {
-    generate_bounded::<MOVE_CAPACITY>(position, list);
+    generate_bounded::<MOVE_CAPACITY>(position, list, None);
 }
 
 /// Return min(2, legal reply count), stopping as soon as the predicate is known.
 /// A result below two also leaves the complete reply list available to reuse.
 pub(crate) fn legal_replies_up_to_two(position: &Position, list: &mut MoveList) -> usize {
-    generate_bounded::<2>(position, list);
+    generate_bounded::<2>(position, list, None);
     list.len
 }
 
-fn generate_bounded<const LIMIT: usize>(position: &Position, list: &mut MoveList) {
+/// PRECONDITION: the token came from this exact child's coherent projection,
+/// targeting its unchanged own king and the parent's attacking color. Only the
+/// private non-diagnostic/unobserved Q seam may supply it after native child
+/// construction and the original repetition test. Standalone callers use None.
+pub(crate) fn legal_replies_up_to_two_with_projected(
+    position: &Position, list: &mut MoveList, projected: ProjectedCheckers,
+) -> usize {
+    generate_bounded::<2>(position, list, Some(projected));
+    list.len
+}
+
+fn generate_bounded<const LIMIT: usize>(
+    position: &Position, list: &mut MoveList, projected: Option<ProjectedCheckers>,
+) {
     list.clear();
     let king = position.piece_squares(position.side, PieceKind::King)[0];
-    let (squares, len) = position
-        .attack_view()
-        .ordered_attackers::<2>(king, position.side.opponent());
-    let checkers = Checkers { squares, len };
+    let checkers = if let Some(known) = projected {
+        Checkers { squares: known.squares, len: known.len as usize }
+    } else {
+        #[cfg(test)]
+        crate::quiescence::q_checker_handoff_tests::record_discovery(LIMIT);
+        let (squares, len) = position
+            .attack_view()
+            .ordered_attackers::<2>(king, position.side.opponent());
+        Checkers { squares, len }
+    };
+    #[cfg(test)]
+    crate::quiescence::q_checker_handoff_tests::record_reply(
+        LIMIT, position, checkers.squares, checkers.len, projected.is_some());
     en_passant_prefix::<LIMIT>(position, list, king);
     if list.len >= LIMIT {
         return;

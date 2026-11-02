@@ -44,6 +44,11 @@ pub struct SearchHistory {
 }
 
 impl SearchHistory {
+    #[cfg(all(test, feature = "child-preparation"))]
+    pub(crate) fn child_preparation_test_snapshot(&self) -> (Vec<Boundary>, Vec<Option<Move>>, usize) {
+        (self.boundaries.clone(), self.arrivals.clone(), self.root)
+    }
+
     #[cfg(feature = "branch-transactions")]
     pub(crate) fn research_bytes(&self) -> usize {
         std::mem::size_of::<Self>()

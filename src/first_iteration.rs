@@ -47,13 +47,10 @@ pub fn run<const DIAGNOSTICS: bool>(
     history: &mut SearchHistory,
     limits: Limits,
 ) -> Result<Outcome, Error> {
-    let worker_scope = search.evaluator.full_worker_scope();
-    let result = run_inner(search, position, history, limits);
-    crate::evaluator::Evaluator::<DIAGNOSTICS>::finish_full_worker_scope(worker_scope);
-    result
+    search.first_iteration_activated(position, history, limits)
 }
 
-fn run_inner<const DIAGNOSTICS: bool>(
+pub(crate) fn run_inner<const DIAGNOSTICS: bool>(
     search: &mut Quiescence<DIAGNOSTICS>,
     position: Position,
     history: &mut SearchHistory,

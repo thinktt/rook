@@ -494,16 +494,10 @@ impl<const D: bool, H: crate::host::Host> Search<D, H> {
         controls: Controls,
         limits: Limits,
     ) -> Result<Outcome, Error> {
-        let worker_scope = self.evaluator.full_worker_scope();
-        self.clear_geometry_permission();
-        let result = self.run_work_timed_inner::<ALLOW_IIO>(position, history, controls, limits);
-        self.clear_geometry_permission();
-        self.timing = None;
-        crate::evaluator::Evaluator::<D>::finish_full_worker_scope(worker_scope);
-        result
+        self.run_work_timed_activated::<ALLOW_IIO>(position, history, controls, limits)
     }
 
-    fn run_work_timed_inner<const ALLOW_IIO: bool>(
+    pub(crate) fn run_work_timed_inner<const ALLOW_IIO: bool>(
         &mut self,
         position: Position,
         history: &mut SearchHistory,

@@ -73,6 +73,34 @@ pub fn compute(
     }
 }
 
+/// One defender's complete term, after its opposite attacker produces pressure.
+pub(crate) fn compute_side(
+    position: &Position,
+    influence: &Influence,
+    defender: Color,
+    activity_pressure: i32,
+) -> i32 {
+    debug_assert!(activity_pressure >= 0);
+    compose(
+        components(position, influence, defender),
+        activity_pressure,
+        position.phase(),
+    )
+}
+
+/// Terms retain the original defender indexing and single cross-color rounding.
+pub(crate) fn combine_sides(
+    terms: [i32; 2],
+    material_score: i32,
+    weights: [i32; 2],
+) -> Shelter {
+    debug_assert!(weights.iter().all(|w| (0..=10_240).contains(w)));
+    Shelter {
+        terms,
+        weighted: combine(terms, material_score, weights),
+    }
+}
+
 #[inline]
 fn relative_rank(color: Color, square: Square) -> u8 {
     if color == Color::White {
@@ -582,6 +610,71 @@ mod tests {
         assert_eq!(
             combine([-40, -20], -100_000, [10_240, 9173]),
             combine([-40, -20], -256, [10_240, 9173])
+        );
+    }
+
+    #[test]
+    fn side_partitions_match_original_with_asymmetric_pressure_weights_and_maps() {
+        for placement in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
+            "r3k2r/pp1n1p2/2b1q1p1/3pP3/2BN1P2/1Q3N2/PP4PP/R3K2R",
+            "7k/8/3n4/2B5/3R4/8/8/K7",
+            "7k/8/8/8/8/8/8/K6R",
+            "7k/8/8/8/8/8/8/K7",
+        ] {
+            let position = Position::from_fen(&format!("{placement} w - - 0 1")).unwrap();
+            for map in [
+                Influence::build(&position),
+                influence(),
+                Influence { profiles: [[255; 64], [0; 64]] },
+            ] {
+                let before = position;
+                let map_before = map;
+                let produced = crate::activity::compute(&position, &map, 0, [1024; 2]);
+                for pressure in [[0, 0], [57, 119], [119, 57], produced.pressure] {
+                    let black = compute_side(&position, &map, Color::Black, pressure[1]);
+                    let white = compute_side(&position, &map, Color::White, pressure[0]);
+                    for material in [-100_000, -256, -1, 0, 217, 100_000] {
+                        for weights in [
+                            [1024, 1024], [10_240, 8192], [17, 9173],
+                            [0, 0], [0, 10_240], [10_240, 0],
+                        ] {
+                            assert_eq!(
+                                combine_sides([white, black], material, weights),
+                                compute(&position, &map, pressure, material, weights),
+                                "{placement}, pressure={pressure:?}, material={material}, weights={weights:?}",
+                            );
+                        }
+                    }
+                }
+                assert_eq!(position, before);
+                assert_eq!(map, map_before);
+            }
+        }
+    }
+
+    #[test]
+    fn side_partitions_compose_opposite_activity_without_cross_side_state() {
+        let position = Position::from_fen("7k/8/8/8/8/8/8/K6R w - - 0 1").unwrap();
+        let map = Influence::build(&position);
+        let white_attack = crate::activity::compute_side(&position, &map, Color::White);
+        let black_attack = crate::activity::compute_side(&position, &map, Color::Black);
+        assert!(white_attack.pressure > black_attack.pressure);
+        let black_shelter = compute_side(&position, &map, Color::Black, white_attack.pressure);
+        // An unrelated supplied map and pressure must leave no retained term.
+        let contrary = Influence { profiles: [[0; 64], [255; 64]] };
+        let _ = compute_side(&position, &contrary, Color::Black, 139);
+        let white_shelter = compute_side(&position, &map, Color::White, black_attack.pressure);
+        let activity = crate::activity::combine_sides(
+            [white_attack, black_attack], 217, [10_240, 0], position.phase(),
+        );
+        assert_eq!(
+            combine_sides([white_shelter, black_shelter], 217, [19, 9173]),
+            compute(&position, &map, activity.pressure, 217, [19, 9173]),
+        );
+        assert_eq!(
+            compute_side(&position, &map, Color::Black, white_attack.pressure),
+            black_shelter,
         );
     }
 

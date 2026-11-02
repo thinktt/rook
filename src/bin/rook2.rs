@@ -72,6 +72,10 @@ fn run() -> Result<(), Failure> {
     let mut fine_work = false;
     let mut requested_threads = 1;
     let mut inspect_threads = false;
+    let mut inspect_color_layout = false;
+    let mut owner_local_inventory = false;
+    let mut q_owner_local_inventory = false;
+    let mut tt_prefetch = false;
     #[cfg(feature = "child-preparation")]
     let mut child_budget = None;
     for option in std::env::args().skip(1) {
@@ -86,6 +90,10 @@ fn run() -> Result<(), Failure> {
             #[cfg(feature = "child-preparation")]
             "--child-preparation=4" => child_budget=Some(4),
             "--inspect-threads" => inspect_threads = true,
+            "--inspect-color-layout" => inspect_color_layout = true,
+            "--owner-local-inventory" => owner_local_inventory = true,
+            "--q-owner-local-inventory" => q_owner_local_inventory = true,
+            "--tt-prefetch" => tt_prefetch = true,
             _ if option.starts_with("--threads=") => {
                 requested_threads = thread_request(&option["--threads=".len()..])?;
             }
@@ -98,11 +106,21 @@ fn run() -> Result<(), Failure> {
     }
     // Disable development counters and root traces in the ordinary binary.
     let mut session = Session::<false>::default();
+    session.set_tt_prefetch(tt_prefetch)
+        .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
+    session.set_owner_local_inventory(owner_local_inventory)
+        .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
+    session.set_q_owner_local_inventory(q_owner_local_inventory)
+        .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
     session.set_threads(requested_threads)
         .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
     #[cfg(feature = "child-preparation")]
     if let Some(budget)=child_budget {session.set_child_preparation_budget(budget)
         .map_err(|message|Failure::Message(message))?;}
+    if inspect_color_layout {
+        println!("{}", session.colors_layout_projection().map_err(Failure::Message)?);
+        return Ok(());
+    }
     if inspect_threads {
         let requested = session.requested_threads().map_err(Failure::Message)?;
         let configured = session.configured_threads().map_err(Failure::Message)?;
@@ -152,6 +170,11 @@ fn run() -> Result<(), Failure> {
             let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
             writeln!(file,"{stats}")?;
         } else {writeln!(errors,"CHILD_PREPARATION_STATS {stats}")?;}
+    }
+    if let Some(path) = std::env::var_os("ROOK2_COLORS_REPORT") {
+        let report = session.finish_colors_report().map_err(Failure::Message)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        writeln!(file, "{report}")?;
     }
     Ok(())
 }

@@ -12,6 +12,35 @@ use crate::types::Move;
 
 pub(crate) const PLIES: usize = 64;
 
+#[cfg(test)]
+mod tt_prefetch_tests {
+    use super::*;
+    struct AlternateHost;
+    impl Host for AlternateHost { const ACTIVE: bool = false; }
+
+    #[test]
+    fn tt_prefetch_option_survives_host_conversion_and_table_replacement() {
+        let position = Position::from_fen("7k/8/8/8/8/8/8/7K w - - 0 1").unwrap();
+        let mut search = Search::<false>::new(&position);
+        assert!(!search.tt_prefetch);
+        search.set_tt_prefetch(true);
+        search.config.tts_bytes = 96;
+        search.ensure_table().unwrap();
+        let (mut active, _) = search.map_host(AlternateHost);
+        assert!(active.tt_prefetch);
+        active.config.tts_bytes = 144;
+        active.ensure_table().unwrap();
+        assert_eq!(active.remembered.as_ref().unwrap().group_count(), 3);
+        assert!(active.tt_prefetch);
+        let (mut saved, _) = active.map_host(NoHost);
+        assert!(saved.tt_prefetch);
+        saved.set_tt_prefetch(false);
+        saved.config.tts_bytes = 96;
+        saved.ensure_table().unwrap();
+        assert!(!saved.tt_prefetch);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub selectivity: i32,
@@ -40,6 +69,10 @@ pub struct Search<const DIAGNOSTICS: bool = true, H: Host = NoHost> {
     pub(crate) learning: Learning,
     pub(crate) remembered: Option<RememberedTable>,
     table_bytes: usize,
+    // Private physical-only experiment, disabled for every default/public caller.
+    pub(crate) tt_prefetch: bool,
+    #[cfg(test)]
+    pub(crate) tt_prefetch_test_calls: usize,
     // Valid only inside a guarded owned-root call; never a Node certificate.
     coherent_geometry: bool,
     pub(crate) pv: [[Move; PLIES]; PLIES],
@@ -49,6 +82,85 @@ pub struct Search<const DIAGNOSTICS: bool = true, H: Host = NoHost> {
     pub(crate) timing: Option<crate::timed::Clock>,
     pub(crate) host: H,
     pub(crate) control: Option<crate::host::Control>,
+}
+
+/// Only this module can construct the facade or use the enclosing callback.
+/// Fixed forwarders call audited bodies; none replaces or configures a worker.
+/// There is deliberately no Deref, receiver accessor or reference return.
+struct ActiveSearch<'a, const D: bool, H: Host> {
+    search: &'a mut Search<D, H>,
+}
+
+impl<const D: bool, H: Host> ActiveSearch<'_, D, H> {
+    fn iterations<const SEEDED: bool, F: FnMut(i32)>(
+        self, position: Position, history: &mut SearchHistory, completed: u8,
+        limits: Limits, seed: u32, randomness: u32, observe_raw: F,
+    ) -> Result<crate::ordinary::Outcome, crate::ordinary::Error> {
+        self.search.run_iterations_body::<SEEDED, F>(
+            position, history, completed, limits, seed, randomness, observe_raw,
+        )
+    }
+
+    fn timed<const ALLOW_IIO: bool>(
+        self, position: Position, history: &mut SearchHistory,
+        controls: crate::timed::Controls, limits: Limits,
+    ) -> Result<crate::timed::Outcome, crate::ordinary::Error> {
+        self.search.run_work_timed_inner::<ALLOW_IIO>(position, history, controls, limits)
+    }
+
+    fn prepare_root(self, position: Position) -> crate::evaluator::Node {
+        self.search.prepare_root_body(position)
+    }
+
+    fn subtree(self, node: &mut crate::evaluator::Node, history: &mut SearchHistory,
+        entry: crate::quiescence::Entry, limits: Limits,
+    ) -> Result<Outcome, Stopped> {
+        self.search.search_subtree_body(node, history, entry, limits)
+    }
+
+    fn subtree_observed<O: crate::quiescence::Observer>(
+        self, node: &mut crate::evaluator::Node, history: &mut SearchHistory,
+        entry: crate::quiescence::Entry, limits: Limits,
+        parent: &crate::evaluator::Retained, observer: &mut O,
+    ) -> Result<Outcome, Stopped> {
+        self.search.search_subtree_observed_body(node, history, entry, limits, parent, observer)
+    }
+
+    #[cfg(test)]
+    fn ordinary_visit(self, node: &mut crate::evaluator::Node, history: &mut SearchHistory,
+        request: crate::ordinary::Request, predecessor: crate::ordinary::Predecessor<'_>,
+    ) -> Result<i32, Stopped> {
+        self.search.visit_ordinary(node, history, request, predecessor)
+    }
+
+    #[cfg(test)]
+    fn q_visit(self, node: &mut crate::evaluator::Node, history: &mut SearchHistory,
+        entry: crate::quiescence::Entry, checked: Option<bool>, replies: bool,
+    ) -> Result<i32, Stopped> {
+        self.search.visit_q(node, history, entry, checked, replies)
+    }
+
+    #[cfg(test)]
+    fn q_visit_observed<O: crate::quiescence::Observer>(
+        self, node: &mut crate::evaluator::Node, history: &mut SearchHistory,
+        entry: crate::quiescence::Entry, checked: Option<bool>, replies: bool,
+        parent: O::Parent, observer: &mut O,
+    ) -> Result<i32, Stopped> {
+        self.search.test_visit_q_observed_body(node, history, entry, checked, replies, parent, observer)
+    }
+
+    fn continue_subtree(self, node: &mut crate::evaluator::Node,
+        history: &mut SearchHistory, entry: crate::quiescence::Entry,
+    ) -> Result<Outcome, Stopped> {
+        self.search.continue_subtree_body(node, history, entry)
+    }
+}
+
+impl<const D: bool> ActiveSearch<'_, D, NoHost> {
+    fn first_iteration(self, position: Position, history: &mut SearchHistory, limits: Limits)
+        -> Result<crate::first_iteration::Outcome, crate::first_iteration::Error> {
+        crate::first_iteration::run_inner(self.search, position, history, limits)
+    }
 }
 
 impl<const DIAGNOSTICS: bool> Search<DIAGNOSTICS, NoHost> {
@@ -69,6 +181,9 @@ impl<const DIAGNOSTICS: bool> Search<DIAGNOSTICS, NoHost> {
                 .as_ref()
                 .map(RememberedTable::research_clone),
             table_bytes: self.table_bytes,
+            tt_prefetch: self.tt_prefetch,
+            #[cfg(test)]
+            tt_prefetch_test_calls: self.tt_prefetch_test_calls,
             coherent_geometry: self.coherent_geometry,
             pv: self.pv,
             pv_len: self.pv_len,
@@ -117,6 +232,12 @@ impl<const DIAGNOSTICS: bool> Search<DIAGNOSTICS, NoHost> {
                 .map_or(0, |table| table.research_bytes() - std::mem::size_of::<RememberedTable>())
     }
 
+    pub(crate) fn first_iteration_activated(&mut self, position: Position,
+        history: &mut SearchHistory, limits: Limits,
+    ) -> Result<crate::first_iteration::Outcome, crate::first_iteration::Error> {
+        self.with_full_activation(|active| active.first_iteration(position, history, limits))
+    }
+
     pub fn new(root: &Position) -> Self {
         Self {
             evaluator: Evaluator::new(root),
@@ -127,6 +248,9 @@ impl<const DIAGNOSTICS: bool> Search<DIAGNOSTICS, NoHost> {
             learning: Learning::default(),
             remembered: None,
             table_bytes: 0,
+            tt_prefetch: false,
+            #[cfg(test)]
+            tt_prefetch_test_calls: 0,
             coherent_geometry: false,
             pv: [[Move::NONE; PLIES]; PLIES],
             pv_len: [0; PLIES],
@@ -140,7 +264,110 @@ impl<const DIAGNOSTICS: bool> Search<DIAGNOSTICS, NoHost> {
 }
 
 impl<const DIAGNOSTICS: bool, H: Host> Search<DIAGNOSTICS, H> {
-    /// Positive total request; the implemented capacity is at most two.
+    fn with_full_activation<R>(
+        &mut self, operation: impl for<'a> FnOnce(ActiveSearch<'a, DIAGNOSTICS, H>) -> R,
+    ) -> R {
+        self.with_full_activation_cleanup(false, operation)
+    }
+
+    fn with_full_activation_cleanup<R>(
+        &mut self, clear_timing: bool,
+        operation: impl for<'a> FnOnce(ActiveSearch<'a, DIAGNOSTICS, H>) -> R,
+    ) -> R {
+        let mut checkpoint = self.evaluator.full_activation_checkpoint();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Opening is protected too: even partially awakened readers are
+            // restored through this same original Search after a panic/error.
+            self.evaluator.open_full_activation(&mut checkpoint)
+                .unwrap_or_else(|error| panic!("FULL worker activation failed: {error}"));
+            operation(ActiveSearch { search: self })
+        }));
+        self.clear_geometry_permission();
+        // Timed normal/error returns retire timing before closing the worker,
+        // preserving the original public entry's cleanup order.
+        if clear_timing && result.is_ok() { self.timing = None; }
+        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.evaluator.restore_full_activation(checkpoint)
+        }));
+        crate::evaluator::finish_activation(result, cleanup)
+    }
+
+    pub(crate) fn run_iterations_activated<const SEEDED: bool, F: FnMut(i32)>(
+        &mut self, position: Position, history: &mut SearchHistory, completed: u8,
+        limits: Limits, seed: u32, randomness: u32, observe_raw: F,
+    ) -> Result<crate::ordinary::Outcome, crate::ordinary::Error> {
+        self.clear_geometry_permission();
+        self.with_full_activation(|active| active.iterations::<SEEDED, F>(
+            position, history, completed, limits, seed, randomness, observe_raw,
+        ))
+    }
+
+    pub(crate) fn run_work_timed_activated<const ALLOW_IIO: bool>(
+        &mut self, position: Position, history: &mut SearchHistory,
+        controls: crate::timed::Controls, limits: Limits,
+    ) -> Result<crate::timed::Outcome, crate::ordinary::Error> {
+        self.clear_geometry_permission();
+        self.with_full_activation_cleanup(true, |active| active.timed::<ALLOW_IIO>(
+            position, history, controls, limits,
+        ))
+    }
+
+    pub(crate) fn prepare_root_activated(&mut self, position: Position) -> crate::evaluator::Node {
+        self.with_full_activation(|active| active.prepare_root(position))
+    }
+
+    pub(crate) fn search_subtree_activated(&mut self, node: &mut crate::evaluator::Node,
+        history: &mut SearchHistory, entry: crate::quiescence::Entry, limits: Limits,
+    ) -> Result<Outcome, Stopped> {
+        self.with_full_activation(|active| active.subtree(node, history, entry, limits))
+    }
+
+    pub(crate) fn search_subtree_observed_activated<O: crate::quiescence::Observer>(
+        &mut self, node: &mut crate::evaluator::Node, history: &mut SearchHistory,
+        entry: crate::quiescence::Entry, limits: Limits,
+        parent: &crate::evaluator::Retained, observer: &mut O,
+    ) -> Result<Outcome, Stopped> {
+        self.with_full_activation(|active| active.subtree_observed(
+            node, history, entry, limits, parent, observer,
+        ))
+    }
+
+    pub(crate) fn continue_subtree_activated(&mut self, node: &mut crate::evaluator::Node,
+        history: &mut SearchHistory, entry: crate::quiescence::Entry,
+    ) -> Result<Outcome, Stopped> {
+        self.with_full_activation(|active| active.continue_subtree(node, history, entry))
+    }
+
+    // Fixed test entry forwards preserve internal ordinary/Q demand controls
+    // without reintroducing a generic mutable-receiver or independent close API.
+    #[cfg(test)]
+    pub(crate) fn test_visit_ordinary_activated(&mut self, node: &mut crate::evaluator::Node,
+        history: &mut SearchHistory, request: crate::ordinary::Request,
+        predecessor: crate::ordinary::Predecessor<'_>,
+    ) -> Result<i32, Stopped> {
+        self.with_full_activation(|active| active.ordinary_visit(node, history, request, predecessor))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_visit_q_activated(&mut self, node: &mut crate::evaluator::Node,
+        history: &mut SearchHistory, entry: crate::quiescence::Entry,
+        checked: Option<bool>, replies: bool,
+    ) -> Result<i32, Stopped> {
+        self.with_full_activation(|active| active.q_visit(node, history, entry, checked, replies))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_visit_q_observed_activated<O: crate::quiescence::Observer>(
+        &mut self, node: &mut crate::evaluator::Node, history: &mut SearchHistory,
+        entry: crate::quiescence::Entry, checked: Option<bool>, replies: bool,
+        parent: O::Parent, observer: &mut O,
+    ) -> Result<i32, Stopped> {
+        self.with_full_activation(|active| active.q_visit_observed(
+            node, history, entry, checked, replies, parent, observer,
+        ))
+    }
+
+    /// Positive total request; the research capacity is at most three.
     pub fn set_threads(&mut self, requested: usize) -> Result<(), String> {
         self.evaluator.set_threads(requested)
     }
@@ -148,6 +375,10 @@ impl<const DIAGNOSTICS: bool, H: Host> Search<DIAGNOSTICS, H> {
     pub fn requested_threads(&self) -> usize { self.evaluator.requested_threads() }
 
     pub fn configured_threads(&self) -> usize { self.evaluator.configured_threads() }
+
+    /// Default-off physical-only research option; no table value is inspected.
+    #[doc(hidden)]
+    pub fn set_tt_prefetch(&mut self, enabled: bool) { self.tt_prefetch = enabled; }
 
     /// Transfer reusable storage; changing a host neither clones nor allocates search buffers.
     pub fn map_host<N: Host>(self, host: N) -> (Search<DIAGNOSTICS, N>, H) {
@@ -160,6 +391,9 @@ impl<const DIAGNOSTICS: bool, H: Host> Search<DIAGNOSTICS, H> {
             learning,
             remembered,
             table_bytes,
+            tt_prefetch,
+            #[cfg(test)]
+            tt_prefetch_test_calls,
             coherent_geometry: _,
             pv,
             pv_len,
@@ -179,6 +413,9 @@ impl<const DIAGNOSTICS: bool, H: Host> Search<DIAGNOSTICS, H> {
                 learning,
                 remembered,
                 table_bytes,
+                tt_prefetch,
+                #[cfg(test)]
+                tt_prefetch_test_calls,
                 coherent_geometry: false,
                 pv,
                 pv_len,

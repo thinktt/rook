@@ -15,6 +15,35 @@ use crate::work_clock::Ledger;
 
 pub const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
+#[cfg(test)]
+mod tt_prefetch_tests {
+    use super::*;
+
+    #[test]
+    fn tt_prefetch_session_default_host_roundtrip_and_active_rejection() {
+        let mut session = Session::<false>::default();
+        assert!(!session.search.as_ref().unwrap().tt_prefetch);
+        session.set_tt_prefetch(true).unwrap();
+        for line in ["level 0 5 0", "time 18100", "cm_parm rnd=0 md=3 tts=65536"] {
+            assert!(matches!(session.idle(line).unwrap(), Action::Reply(_)));
+        }
+        let before = session.position();
+        let (result, _) = session.go_live(crate::host::NoHost, 0, Limits {nodes:Some(1)}, 3, false);
+        assert!(result.is_err());
+        assert!(session.search.as_ref().unwrap().tt_prefetch);
+        assert!(session.search.as_ref().unwrap().remembered.is_some());
+        assert!(session.search.as_ref().unwrap().work().charged_search_units > 0);
+        assert_eq!(session.position(), before);
+        assert_eq!(session.game_ply(), 0);
+        let held = session.search.take();
+        assert!(session.set_tt_prefetch(false).is_err());
+        session.search = held;
+        assert!(session.search.as_ref().unwrap().tt_prefetch);
+        session.set_tt_prefetch(false).unwrap();
+        assert!(!session.search.as_ref().unwrap().tt_prefetch);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameResult {
     Checkmate(Color),
@@ -136,10 +165,25 @@ impl<const D: bool> Default for Session<D> {
 }
 
 impl<const D: bool> Session<D> {
-    /// Positive total request, configured to at most two engine threads.
+    /// Positive total request, configured to at most three research engine threads.
     pub fn set_threads(&mut self, requested: usize) -> Result<(), String> {
         self.search.as_mut().ok_or("search is currently active")?
             .set_threads(requested)
+    }
+
+    pub fn set_owner_local_inventory(&mut self, enabled: bool) -> Result<(), String> {
+        self.search.as_mut().ok_or("search is currently active")?.evaluator.set_owner_local_inventory(enabled)
+    }
+
+    pub fn set_q_owner_local_inventory(&mut self, enabled: bool) -> Result<(), String> {
+        self.search.as_mut().ok_or("search is currently active")?.evaluator.set_q_owner_local_inventory(enabled)
+    }
+
+    /// Private wire-research switch; all default sessions leave it disabled.
+    #[doc(hidden)]
+    pub fn set_tt_prefetch(&mut self, enabled: bool) -> Result<(), String> {
+        self.search.as_mut().ok_or("search is currently active")?.set_tt_prefetch(enabled);
+        Ok(())
     }
 
     pub fn requested_threads(&self) -> Result<usize, String> {
@@ -148,6 +192,14 @@ impl<const D: bool> Session<D> {
 
     pub fn configured_threads(&self) -> Result<usize, String> {
         Ok(self.search.as_ref().ok_or("search is currently active")?.configured_threads())
+    }
+
+    pub fn finish_colors_report(&mut self) -> Result<String, String> {
+        self.search.as_mut().ok_or("search is active")?.evaluator.finish_colors_report()
+    }
+
+    pub fn colors_layout_projection(&self) -> Result<String, String> {
+        self.search.as_ref().ok_or("search is currently active")?.evaluator.colors_layout_projection()
     }
 
     #[cfg(feature = "child-preparation")]

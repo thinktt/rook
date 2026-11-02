@@ -7,7 +7,7 @@ use crate::influence::Influence;
 use crate::pawn_structure::{self, PawnCache};
 use crate::position::Position;
 use crate::types::{Color, Move, MoveKind, Piece, PieceKind, Square};
-use crate::{endgame, pawn_progress, pawn_terms, positional_terms};
+use crate::{endgame, positional_terms, pawn_chain};
 
 #[cfg(test)]
 std::thread_local! {
@@ -269,15 +269,98 @@ pub struct FastDetails {
     pub finished: endgame::Finished,
 }
 
+/// A checkpoint has no independent colors-worker closing capability. Restoring
+/// it always requires exclusive access to the original enclosing receiver.
+pub(crate) struct FullActivation {
+    saved_depth: usize,
+    current: Option<crate::evaluator_worker::ActiveScope>,
+}
+
+/// Owned prefix results cross the standalone activation boundary. Inline and
+/// parallel execution use exactly this same prefix and finishing suffix.
+struct FullPrefix {
+    phase: crate::position::Phase,
+    material: i32,
+    structure: i32,
+    progress: i32,
+    central: i32,
+    bishops: i32,
+    patterns: i32,
+    squares: i32,
+    pawn_queries: u64,
+    pawn_reused: bool,
+    chain: evaluator_worker::ActivityShelter,
+}
+
+/// This closed facade exposes only the fixed numerical prefix. It cannot return
+/// a receiver borrow, replace/configure the evaluator, or close its worker.
+struct ActiveEvaluator<'a, const D: bool> {
+    evaluator: &'a mut Evaluator<D>,
+}
+
+impl<const D: bool> ActiveEvaluator<'_, D> {
+    #[cfg(test)]
+    fn ordinary_inventory(&mut self, node: &mut Node, influence: &Influence,
+        checked: bool, coherent: bool, list: &mut crate::movegen::MoveList,
+    ) -> (Evaluation, bool) {
+        self.evaluator.full_ordinary_inventory(node, influence, checked, coherent, list)
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> EvalStats { self.evaluator.stats }
+
+    fn prefix<const FRESH: bool, const HOOK: bool, H: FnOnce(&Position)>(
+        self, node: &Node, influence: &Influence, prepare_enabled: bool,
+        coherent: bool, inventory: H,
+    ) -> FullPrefix {
+        self.evaluator.full_prefix::<FRESH, HOOK, H>(
+            node, influence, prepare_enabled, coherent, inventory,
+        )
+    }
+}
+
+/// Cleanup cannot replace an already propagating panic, including if a cold
+/// cleanup path itself panics. Both wrappers call this only after attempting to
+/// restore the actual original receiver.
+pub(crate) fn finish_activation<R>(
+    result: std::thread::Result<R>,
+    cleanup: std::thread::Result<Result<(), String>>,
+) -> R {
+    match result {
+        Ok(value) => {
+            match cleanup {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => panic!("FULL worker scope closure failed: {error}"),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+            value
+        }
+        Err(panic) => {
+            match cleanup {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("FULL worker scope close failed during unwind: {error}"),
+                Err(_) => eprintln!("FULL worker scope close panicked during unwind"),
+            }
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
 pub struct Evaluator<const DIAGNOSTICS: bool = true> {
     pub root: RootContext,
     pub parameters: Parameters,
     pub draw_preference: i32,
     pub variation_range: u32,
     weights: Weights,
-    pawns: PawnCache,
+    pawns: Option<PawnCache>,
+    pawn_poisoned: bool,
+    cache_peer_worker: Option<crate::cache_peer_worker::CachePeerWorker>,
     requested_threads: usize,
     full_worker: Option<ActivityShelterWorker>,
+    current_activation_depth: usize,
+    colors_worker: Option<crate::colors_worker::ColorsWorker>,
+    owner_local_inventory: bool,
+    q_owner_local_inventory: bool,
     #[cfg(feature = "child-preparation")]
     child_preparation: Option<crate::child_preparation::ChildPreparation>,
     pub stats: EvalStats,
@@ -289,7 +372,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
     #[cfg(feature = "branch-transactions")]
     pub(crate) fn research_clone(&self) -> Self {
         assert!(
-            self.full_worker.is_none(),
+            self.full_worker.is_none() && self.colors_worker.is_none() && self.cache_peer_worker.is_none(),
             "branch pilot requires inline evaluation"
         );
         Self {
@@ -298,9 +381,15 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             draw_preference: self.draw_preference,
             variation_range: self.variation_range,
             weights: self.weights,
-            pawns: self.pawns.research_clone(),
+            pawns: Some(self.pawns.as_ref().expect("local cache absent").research_clone()),
+            pawn_poisoned: self.pawn_poisoned,
+            cache_peer_worker: None,
             requested_threads: self.requested_threads,
             full_worker: None,
+            current_activation_depth: 0,
+            colors_worker: None,
+            owner_local_inventory: self.owner_local_inventory,
+            q_owner_local_inventory: self.q_owner_local_inventory,
             #[cfg(feature = "child-preparation")]
             child_preparation: None,
             stats: self.stats,
@@ -309,17 +398,17 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
 
     #[cfg(feature = "branch-transactions")]
     pub(crate) fn research_pawns(&mut self) -> &mut PawnCache {
-        &mut self.pawns
+        self.pawns.as_mut().expect("local cache absent")
     }
 
     #[cfg(feature = "branch-transactions")]
     pub(crate) fn research_eq(&self, other: &Self) -> bool {
-        self.stats == other.stats && self.pawns.research_eq(&other.pawns)
+        self.stats == other.stats && self.pawns.as_ref().expect("local cache absent").research_eq(other.pawns.as_ref().expect("local cache absent"))
     }
 
     #[cfg(feature = "branch-transactions")]
     pub(crate) fn research_attach_sink(&mut self, sink: Option<crate::branch_journal::Sink>) {
-        self.pawns.attach_sink(sink);
+        self.pawns.as_mut().expect("local cache absent").attach_sink(sink);
     }
 
     pub fn new(position: &Position) -> Self {
@@ -331,9 +420,15 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             weights,
             draw_preference,
             variation_range,
-            pawns: PawnCache::new(),
+            pawns: Some(PawnCache::new()),
+            pawn_poisoned: false,
+            cache_peer_worker: None,
             requested_threads: 1,
             full_worker: None,
+            current_activation_depth: 0,
+            colors_worker: None,
+            owner_local_inventory: false,
+            q_owner_local_inventory: false,
             #[cfg(feature = "child-preparation")]
             child_preparation: None,
             stats: EvalStats::default(),
@@ -343,7 +438,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
     /// Request a positive total thread budget. Requests above one query the
     /// configuring thread's permitted affinity before changing configuration.
     /// Exactly one permitted CPU caps execution at one; otherwise the capacity
-    /// is min(requested, 2). Later external placement does not change this cap.
+    /// is min(requested, permitted, 4). Later placement does not change this cap.
     /// The helper inherits allowed affinity and parks outside owned scopes.
     pub fn set_threads(&mut self, requested: usize) -> Result<(), String> {
         self.set_threads_with_affinity(requested, crate::thread_budget::permitted_cpus)
@@ -354,6 +449,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         requested: usize,
         permitted_cpus: impl FnOnce() -> Result<usize, String>,
     ) -> Result<(), String> {
+        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
         if requested == 0 {
             return Err("thread request must be positive".into());
         }
@@ -363,25 +459,72 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             match permitted_cpus()? {
                 0 => return Err("permitted CPU affinity is empty".into()),
                 1 => 1,
-                _ => requested.min(2),
+                available => requested.min(available).min(4),
             }
         };
+        #[cfg(feature = "branch-transactions")]
+        if configured == 4 {
+            return Err("cache-peer4 excludes branch-transactions journal builds".into());
+        }
         #[cfg(feature = "child-preparation")]
         if configured != 1 && self.child_preparation.is_some() {
             return Err("child preparation and FULL worker cannot be nested".into());
         }
+        // Start the new numerical owner before retiring the old one. A startup
+        // failure leaves the current mode/cache intact; no pawn state moves.
         match configured {
             1 => {
-                if let Some(worker) = self.full_worker.as_mut() {
-                    worker.shutdown()?;
-                }
+                self.recover_cache_peer()?;
+                self.cache_peer_worker = None;
+                if let Some(worker) = self.full_worker.as_mut() { worker.shutdown()?; }
+                if let Some(worker) = self.colors_worker.as_mut() { worker.shutdown()?; }
                 self.full_worker = None;
+                self.colors_worker = None;
             }
             2 => {
-                if let Some(worker) = self.full_worker.as_ref() {
+                let replacement = if let Some(worker) = self.full_worker.as_ref() {
+                    worker.check_running()?;
+                    None
+                } else { Some(ActivityShelterWorker::start()?) };
+                self.recover_cache_peer()?;
+                self.cache_peer_worker = None;
+                if let Some(worker) = self.colors_worker.as_mut() { worker.shutdown()?; }
+                self.colors_worker = None;
+                if let Some(worker) = replacement { self.full_worker = Some(worker); }
+            }
+            3 => {
+                let replacement = if let Some(worker) = self.colors_worker.as_ref() {
+                    worker.check_running()?;
+                    None
+                } else { Some(crate::colors_worker::ColorsWorker::start()?) };
+                self.recover_cache_peer()?;
+                self.cache_peer_worker = None;
+                if let Some(worker) = self.full_worker.as_mut() { worker.shutdown()?; }
+                self.full_worker = None;
+                if let Some(worker) = replacement { self.colors_worker = Some(worker); }
+            }
+            4 => {
+                if let Some(worker) = self.cache_peer_worker.as_ref() {
                     worker.check_running()?;
                 } else {
-                    self.full_worker = Some(ActivityShelterWorker::start()?);
+                    // All three startup acknowledgments precede taking ACTUAL cache.
+                    let mut worker = crate::cache_peer_worker::CachePeerWorker::start()?;
+                    if let Some(old) = self.colors_worker.as_mut() { old.shutdown()?; }
+                    if let Some(old) = self.full_worker.as_mut() { old.shutdown()?; }
+                    self.colors_worker = None;
+                    self.full_worker = None;
+                    let mut core = Some(self.pawns.take().ok_or("local pawn cache absent")?.into_core());
+                    let installed = worker.install_cache(&mut core);
+                    // A cold rejection before transfer leaves this exact core here.
+                    if let Some(core) = core { self.pawns = Some(PawnCache::from_core(core)); }
+                    self.cache_peer_worker = Some(worker);
+                    if let Err(error) = installed {
+                        // Never retry a remotely selected FULL. This cold install
+                        // has no FULL flight, and recovery returns only actual state.
+                        let recovery = self.recover_cache_peer();
+                        if recovery.is_ok() { self.cache_peer_worker = None; }
+                        return Err(recovery.err().unwrap_or(error));
+                    }
                 }
             }
             _ => unreachable!(),
@@ -394,7 +537,20 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
 
     /// Configured capacity, rather than a claim that both threads run at once.
     pub fn configured_threads(&self) -> usize {
-        if self.full_worker.is_some() { 2 } else { 1 }
+        if self.cache_peer_worker.is_some() { 4 } else if self.colors_worker.is_some() { 3 } else if self.full_worker.is_some() { 2 } else { 1 }
+    }
+
+    /// Cold research option; this starts no worker and changes no thread budget.
+    pub fn set_owner_local_inventory(&mut self, enabled: bool) -> Result<(), String> {
+        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
+        self.owner_local_inventory = enabled;
+        Ok(())
+    }
+
+    pub fn set_q_owner_local_inventory(&mut self, enabled: bool) -> Result<(), String> {
+        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
+        self.q_owner_local_inventory = enabled;
+        Ok(())
     }
 
     // The archived transaction prototype still calls its original strict API.
@@ -409,8 +565,9 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
 
     #[cfg(feature = "child-preparation")]
     pub fn set_child_preparation_budget(&mut self, budget: usize) -> Result<(), String> {
+        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
         if ![1,2,4].contains(&budget) {return Err("child preparation budget must be1,2,4".into());}
-        if self.full_worker.is_some() {return Err("child preparation requires inline FULL mode".into());}
+        if self.full_worker.is_some() || self.colors_worker.is_some() || self.cache_peer_worker.is_some() {return Err("child preparation requires inline FULL mode".into());}
         if let Some(mut old)=self.child_preparation.take() {old.shutdown()?;}
         if budget>1 {self.child_preparation=Some(crate::child_preparation::ChildPreparation::start(budget-1)?);}
         Ok(())
@@ -443,20 +600,130 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         pool.begin(jobs)
     }
 
-    /// Owns one lexical search activation; the guard parks the helper on every exit.
-    pub(crate) fn full_worker_scope(&self) -> Option<crate::evaluator_worker::ActiveScope> {
-        self.full_worker.as_ref().map(|worker| worker.start_active_scope()
-            .unwrap_or_else(|error|panic!("FULL worker activation failed: {error}")))
+    pub(crate) fn full_activation_checkpoint(&self) -> FullActivation {
+        FullActivation { saved_depth: self.full_activation_depth(), current: None }
     }
 
-    /// Normal returns check closure; Drop is only abandoned-path cleanup.
-    pub(crate) fn finish_full_worker_scope(scope: Option<crate::evaluator_worker::ActiveScope>) {
-        if let Some(scope) = scope {
-            scope.finish().unwrap_or_else(|error|panic!("FULL worker scope closure failed: {error}"));
+    fn full_activation_depth(&self) -> usize {
+        if let Some(worker) = self.cache_peer_worker.as_ref() { worker.activation_depth() } else {
+            self.colors_worker.as_ref().map_or(self.current_activation_depth, |worker| worker.activation_depth())
         }
     }
 
+    pub(crate) fn open_full_activation(&mut self, checkpoint: &mut FullActivation) -> Result<(), String> {
+        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
+        if let Some(worker) = self.cache_peer_worker.as_mut() {
+            if let Err(error) = worker.activate() { self.pawn_poisoned = true; return Err(error); }
+        } else if let Some(worker) = self.colors_worker.as_mut() {
+            worker.activate()?;
+        } else if let Some(worker) = self.full_worker.as_ref() {
+            // Mode2 retains its existing guard privately. No guard is created
+            // by FULL calls already enclosed by a search activation.
+            checkpoint.current = Some(worker.start_active_scope()?);
+            self.current_activation_depth = self.current_activation_depth.checked_add(1)
+                .expect("FULL activation depth exhausted");
+        }
+        #[cfg(test)]
+        activation_tests::record_depth(self.full_activation_depth());
+        Ok(())
+    }
+
+    pub(crate) fn restore_full_activation(&mut self, mut checkpoint: FullActivation) -> Result<(), String> {
+        if let Some(worker) = self.cache_peer_worker.as_mut() {
+            if let Err(error) = worker.restore_activation(checkpoint.saved_depth) {
+                self.pawn_poisoned = true;
+                return Err(error);
+            }
+        } else if let Some(worker) = self.colors_worker.as_mut() {
+            // The worker makes terminal/drained restoration idempotent and
+            // never restores a saved positive depth after terminal shutdown.
+            worker.restore_activation(checkpoint.saved_depth)?;
+        } else {
+            // Mode2 keeps the original guard contract, but this new local
+            // mirror must never resurrect depth after inner terminal shutdown.
+            // Zero it before cleanup too, so cleanup panic/Err leaves it zero.
+            self.current_activation_depth = 0;
+            let result = match checkpoint.current.take() {
+                Some(scope) => scope.finish(),
+                None => Ok(()),
+            };
+            if result.is_ok() && self.full_worker.as_ref()
+                .is_some_and(|worker| worker.check_running().is_ok())
+            {
+                self.current_activation_depth = checkpoint.saved_depth;
+            }
+            result?;
+        }
+        #[cfg(test)]
+        activation_tests::record_depth(self.full_activation_depth());
+        Ok(())
+    }
+
+    fn with_full_activation<R>(
+        &mut self, operation: impl for<'a> FnOnce(ActiveEvaluator<'a, DIAGNOSTICS>) -> R,
+    ) -> R {
+        let mut checkpoint = self.full_activation_checkpoint();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.open_full_activation(&mut checkpoint)
+                .unwrap_or_else(|error| panic!("FULL worker activation failed: {error}"));
+            operation(ActiveEvaluator { evaluator: self })
+        }));
+        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.restore_full_activation(checkpoint)
+        }));
+        finish_activation(result, cleanup)
+    }
+
+    /// Opt-in cold projection of an actual parked colors3 worker instance.
+    pub fn colors_layout_projection(&self) -> Result<String, String> {
+        self.colors_worker.as_ref()
+            .ok_or_else(|| "color layout inspection requires configured threads=3".to_string())?
+            .layout_projection()
+    }
+
+    /// Research-only reporting after joined shutdown; no protocol output inside
+    /// search and no numerical/statistical reset when a report is requested.
+    pub fn finish_colors_report(&mut self) -> Result<String, String> {
+        if self.cache_peer_worker.is_some() {
+            self.recover_cache_peer()?;
+            Ok(self.cache_peer_worker.as_ref().unwrap().readiness_report())
+        } else if let Some(worker) = self.colors_worker.as_mut() {
+            worker.shutdown()?;
+            Ok(worker.readiness_report())
+        } else {
+            if let Some(worker) = self.full_worker.as_mut() { worker.shutdown()?; }
+            Ok("{\"schema\":\"rook2-colors-readiness-v1\",\"enabled\":false}".into())
+        }
+    }
+
+    fn assert_pawn_healthy(&self) {
+        assert!(!self.pawn_poisoned, "cache-peer evaluator is terminally poisoned");
+        if let Some(worker) = self.cache_peer_worker.as_ref() {
+            worker.check_running().unwrap_or_else(|error| panic!("cache-peer evaluator failed: {error}"));
+        }
+    }
+
+    fn fail_cache_peer(&mut self, error: String) -> ! {
+        self.pawn_poisoned = true;
+        panic!("cache-peer evaluator failed: {error}")
+    }
+
+    fn recover_cache_peer(&mut self) -> Result<(), String> {
+        let Some(worker) = self.cache_peer_worker.as_mut() else { return Ok(()); };
+        let result = worker.shutdown();
+        if self.pawns.is_none() {
+            if let Some(core) = worker.take_joined_cache() { self.pawns = Some(PawnCache::from_core(core)); }
+            else {
+                self.pawn_poisoned = true;
+                return Err("cache-peer lost authoritative core; evaluator terminally poisoned".into());
+            }
+        }
+        if result.is_err() { self.pawn_poisoned = true; }
+        result
+    }
+
     pub fn begin_search(&mut self, position: &Position) {
+        self.assert_pawn_healthy();
         #[cfg(feature = "child-preparation")]
         if let Some(pool)=self.child_preparation.as_mut() {pool.reset();}
         (
@@ -465,7 +732,11 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             self.draw_preference,
             self.variation_range,
         ) = self.parameters.bind(position);
-        self.pawns.clear();
+        if let Some(worker) = self.cache_peer_worker.as_mut() {
+            if let Err(error) = worker.reset_cache() { self.fail_cache_peer(error); }
+        } else {
+            self.pawns.as_mut().expect("local pawn cache absent").clear();
+        }
         self.stats = EvalStats::default();
     }
 
@@ -558,13 +829,83 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         observer: F,
         details: D,
     ) -> Evaluation {
+        self.full_impl_hook::<FRESH, false, _, _, _>(node, influence, in_check, observer, details, false, |_| {})
+    }
+
+    /// Only the private ordinary consumer can request early generation. The
+    /// caller's coherence permission and destination row remain caller-owned.
+    pub(crate) fn full_ordinary_inventory(
+        &mut self,
+        node: &mut Node,
+        influence: &Influence,
+        checked: bool,
+        coherent: bool,
+        list: &mut crate::movegen::MoveList,
+    ) -> (Evaluation, bool) {
+        let mut prepared = false;
+        let evaluation = self.full_impl_hook::<false, true, _, _, _>(
+            node, influence, checked, |_| {}, |_| {}, coherent, |position| {
+                crate::movegen::generate_legal(position, list);
+                prepared = true;
+            },
+        );
+        (evaluation, prepared)
+    }
+
+    fn full_impl_hook<const FRESH: bool, const HOOK: bool, F: FnOnce(Components), D: FnOnce(FullDetails), H: FnOnce(&Position)>(
+        &mut self,
+        node: &mut Node,
+        influence: &Influence,
+        in_check: bool,
+        observer: F,
+        details: D,
+        coherent: bool,
+        inventory: H,
+    ) -> Evaluation {
+        self.full_impl_prepare::<FRESH, HOOK, _, _, _>(
+            node, influence, in_check, observer, details, self.owner_local_inventory, coherent, inventory,
+        )
+    }
+
+    fn full_impl_prepare<const FRESH: bool, const HOOK: bool, F: FnOnce(Components), D: FnOnce(FullDetails), H: FnOnce(&Position)>(
+        &mut self,
+        node: &mut Node,
+        influence: &Influence,
+        in_check: bool,
+        observer: F,
+        details: D,
+        prepare_enabled: bool,
+        coherent: bool,
+        inventory: H,
+    ) -> Evaluation {
+        self.assert_pawn_healthy();
+        let standalone = self.full_activation_depth() == 0
+            && (self.full_worker.is_some() || self.colors_worker.is_some() || self.cache_peer_worker.is_some());
+        let prefix = if standalone {
+            self.with_full_activation(|active| active.prefix::<FRESH, HOOK, H>(
+                node, influence, prepare_enabled, coherent, inventory,
+            ))
+        } else {
+            // The enclosing search owns cleanup. There is no per-FULL catch,
+            // lease, Arc clone or nesting change along this path.
+            self.full_prefix::<FRESH, HOOK, H>(node, influence, prepare_enabled, coherent, inventory)
+        };
+        self.full_suffix(node, in_check, observer, details, prefix)
+    }
+
+    fn full_prefix<const FRESH: bool, const HOOK: bool, H: FnOnce(&Position)>(
+        &mut self, node: &Node, influence: &Influence, prepare_enabled: bool,
+        coherent: bool, inventory: H,
+    ) -> FullPrefix {
         let position = &node.position;
         let phase = position.phase();
         let material = self.root.material(position);
-        // Standalone public evaluator calls get a one-call lifetime. Search
-        // owners already hold an outer scope, so their handoff stays active.
-        let call_scope = self.full_worker.as_ref().and_then(|worker|worker.start_call_scope()
-            .unwrap_or_else(|error|panic!("FULL worker call activation failed: {error}")));
+        if self.cache_peer_worker.is_some() {
+            return self.cache_peer_prefix::<FRESH, HOOK, H>(node, influence, phase, material, prepare_enabled, coherent, inventory);
+        }
+        let colors_token = self.colors_worker.as_mut().map(|worker| worker.dispatch(
+            position, influence, material, self.weights.mobility, self.weights.shelter,
+        ).unwrap_or_else(|error|panic!("colors dispatch failed: {error}")));
         // Snapshot every worker input on every FULL, including authoritative
         // supplied maps and the current root-bound weights after begin_search.
         if let Some(worker) = self.full_worker.as_mut() {
@@ -584,17 +925,19 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
                 reused: false,
             }
         } else {
-            self.pawns.select(position, influence)
+            self.pawns.as_mut().expect("local pawn cache absent").select(position, influence)
         };
-        let pawn = pawn_terms::compute(position, influence, &selected.structure);
-        // Keep inline execution at the original chain position. Both routes
-        // invoke the same numerical kernels and share the composition below.
+        let pawn = pawn_chain::compute(position, influence, phase, material,
+            self.weights.structure, self.weights.progress, selected);
+        // All modes share the complete pawn numerical body. Inline Activity now
+        // follows weighted pawn/progress work; the matched serial control prices
+        // this deliberate instruction-order/source drift.
         #[cfg(feature = "child-preparation")]
         let prepared_chain=self.child_preparation.as_mut().and_then(|pool|pool.take_chain(
             position,influence,material,self.weights.mobility,self.weights.shelter));
         #[cfg(not(feature = "child-preparation"))]
         let prepared_chain: Option<evaluator_worker::ActivityShelter> = None;
-        let inline_chain = if self.full_worker.is_none() {
+        let inline_chain = if self.full_worker.is_none() && self.colors_worker.is_none() {
             Some(prepared_chain.unwrap_or_else(||evaluator_worker::compute(
                 position,
                 influence,
@@ -605,40 +948,73 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         } else {
             None
         };
-        let structure = pawn_progress::structure_weighted(
-            phase,
-            pawn.structure,
-            pawn.piece,
-            self.weights.structure,
-        );
-        // This producer has no state or charged relation work. At a zero final
-        // phase factor, its weighted result is identically zero.
-        let progress = if phase.middlegame == 0 && phase.endgame == 0 {
-            0
-        } else {
-            pawn_progress::selected(
-                position,
-                influence,
-                &selected.structure,
-                phase,
-                material,
-                self.weights.progress,
-            )
-            .weighted
-        };
+        let structure = pawn.structure;
+        let progress = pawn.progress;
         let central = positional_terms::central(influence, phase, self.weights.central);
         let patterns = positional_terms::patterns(position);
         let squares = self.root.square_balance_from(position, node.retained.nonking_squares);
         // No retained changes, tempo, relation-ledger publication or finishing
         // occurs until the actual worker output has joined the owner branch.
-        let chain = if let Some(worker) = self.full_worker.as_mut() {
+        let chain = if let Some(worker) = self.colors_worker.as_mut() {
+            worker.owner_ready(colors_token.unwrap())
+                .unwrap_or_else(|error|panic!("colors owner-ready failed: {error}"));
+            if HOOK && prepare_enabled && coherent
+                && !worker.is_complete_now(colors_token.unwrap())
+                    .unwrap_or_else(|error| panic!("colors inventory readiness failed: {error}"))
+            {
+                inventory(position);
+            }
+            worker.complete().unwrap_or_else(|error|panic!("colors completion failed: {error}"))
+        } else if let Some(worker) = self.full_worker.as_mut() {
             worker
                 .complete()
                 .unwrap_or_else(|error| panic!("FULL evaluator completion failed: {error}"))
         } else {
             inline_chain.unwrap()
         };
-        Self::finish_full_worker_scope(call_scope);
+        FullPrefix {
+            phase, material, structure, progress, central: central.weighted,
+            bishops: patterns.bishop_coordination, patterns: patterns.opening, squares,
+            pawn_queries: pawn.relation_queries, pawn_reused: pawn.reused, chain,
+        }
+    }
+
+    fn cache_peer_prefix<const FRESH: bool, const HOOK: bool, H: FnOnce(&Position)>(
+        &mut self, node: &Node, influence: &Influence, phase: crate::position::Phase,
+        material: i32, prepare_enabled: bool, coherent: bool, inventory: H,
+    ) -> FullPrefix {
+        let position = &node.position;
+        let request = crate::cache_peer_worker::PawnRequest {
+            fresh: FRESH, phase, material, structure_weights: self.weights.structure,
+            progress_weights: self.weights.progress,
+        };
+        let worker = self.cache_peer_worker.as_mut().unwrap();
+        let result = (|| {
+            let token = worker.dispatch(position, influence, material, self.weights.mobility, self.weights.shelter, request)?;
+            let central = positional_terms::central(influence, phase, self.weights.central);
+            let patterns = positional_terms::patterns(position);
+            let squares = self.root.square_balance_from(position, node.retained.nonking_squares);
+            worker.owner_ready(token)?;
+            // FROZEN policy: color pair only, even while pawn remains pending.
+            if HOOK && prepare_enabled && coherent && !worker.is_complete_now(token)? { inventory(position); }
+            let (chain, pawn) = worker.complete()?;
+            Ok::<_, String>(FullPrefix {
+                phase, material, structure: pawn.structure, progress: pawn.progress,
+                central: central.weighted, bishops: patterns.bishop_coordination,
+                patterns: patterns.opening, squares, pawn_queries: pawn.relation_queries,
+                pawn_reused: pawn.reused, chain,
+            })
+        })();
+        result.unwrap_or_else(|error| self.fail_cache_peer(error))
+    }
+
+    fn full_suffix<F: FnOnce(Components), D: FnOnce(FullDetails)>(
+        &mut self, node: &mut Node, in_check: bool, observer: F, details: D,
+        prefix: FullPrefix,
+    ) -> Evaluation {
+        let FullPrefix { phase, material, structure, progress, central, bishops, patterns,
+            squares, pawn_queries, pawn_reused, chain } = prefix;
+        let position = &node.position;
         let activity = chain.activity;
         let shelter = chain.shelter;
         let tempo = if in_check {
@@ -662,19 +1038,19 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             pawn_structure: structure,
             pawn_progress: progress,
             activity: activity.weighted,
-            central: central.weighted,
+            central,
             shelter: shelter.weighted,
-            bishops: patterns.bishop_coordination,
-            patterns: patterns.opening,
+            bishops,
+            patterns,
             tempo,
         };
         node.retained.positional = components.positional();
         node.retained.pawn_progress = progress;
         node.retained.age = 0;
-        let queries = pawn.relation_queries + activity.relation_queries;
+        let queries = pawn_queries + activity.relation_queries;
         if DIAGNOSTICS {
             self.stats.full += 1;
-            if selected.reused {
+            if pawn_reused {
                 self.stats.pawn_reuses += 1;
             } else {
                 self.stats.pawn_replacements += 1;
@@ -688,7 +1064,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
                 components,
                 base,
                 finished,
-                pawn_entry_reused: selected.reused,
+                pawn_entry_reused: pawn_reused,
             });
         })
     }
@@ -739,6 +1115,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         in_check: bool,
         observer: F,
     ) -> Evaluation {
+        self.assert_pawn_healthy();
         if DIAGNOSTICS {
             self.stats.fast += 1;
         }
@@ -789,6 +1166,31 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             node, lower, upper, capture_exception, scratch, coherent_geometry,
             |_| {}, |_| {}, |_| {},
         )
+    }
+
+    /// Private unchecked, non-observed Q selection. The caller excludes reused
+    /// replies and owns a disjoint row; actual FULL selection remains unchanged.
+    pub(crate) fn select_noncheck_q_inventory(
+        &mut self,
+        node: &mut Node,
+        lower: i32,
+        upper: i32,
+        capture_exception: bool,
+        scratch: &mut Option<Influence>,
+        coherent: bool,
+        allow_preparation: bool,
+        list: &mut crate::movegen::MoveList,
+    ) -> (Selection, bool) {
+        let enabled = self.q_owner_local_inventory && allow_preparation;
+        let mut prepared = false;
+        let selection = self.select_noncheck_hook::<false, false, true, _, _, _, _>(
+            node, lower, upper, capture_exception, scratch, coherent,
+            |_| {}, |_| {}, |_| {}, enabled, |position| {
+                crate::tactical::generate_for_search(position, list, coherent);
+                prepared = true;
+            },
+        );
+        (selection, prepared)
     }
 
     /// Observe actual selected stages without changing sparse admission, strict
@@ -859,14 +1261,40 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         capture_exception: bool,
         scratch: &mut Option<Influence>,
         coherent_geometry: bool,
-        mut full_observer: F,
-        mut fast_observer: G,
-        mut stage_observer: S,
+        full_observer: F,
+        fast_observer: G,
+        stage_observer: S,
     ) -> Selection
     where
         F: FnMut(FullDetails),
         G: FnMut(FastDetails),
         S: FnMut(EvaluationStage),
+    {
+        self.select_noncheck_hook::<OBSERVE, STAGES, false, _, _, _, _>(
+            node, lower, upper, capture_exception, scratch, coherent_geometry,
+            full_observer, fast_observer, stage_observer, false, |_| {},
+        )
+    }
+
+    fn select_noncheck_hook<const OBSERVE: bool, const STAGES: bool, const QHOOK: bool, F, G, S, H>(
+        &mut self,
+        node: &mut Node,
+        lower: i32,
+        upper: i32,
+        capture_exception: bool,
+        scratch: &mut Option<Influence>,
+        coherent_geometry: bool,
+        mut full_observer: F,
+        mut fast_observer: G,
+        mut stage_observer: S,
+        prepare_enabled: bool,
+        inventory: H,
+    ) -> Selection
+    where
+        F: FnMut(FullDetails),
+        G: FnMut(FastDetails),
+        S: FnMut(EvaluationStage),
+        H: FnOnce(&Position),
     {
         let sparse = node.position.counts.iter().all(|c| {
             (c[1] as u16
@@ -884,6 +1312,10 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
                     self.full_stage_observed(node, influence, |stage| stage_observer(stage))
                 } else if OBSERVE {
                     self.full_detailed_observed(node, influence, false, |details| full_observer(details))
+                } else if QHOOK {
+                    self.full_impl_prepare::<false, true, _, _, _>(
+                        node, influence, false, |_| {}, |_| {}, prepare_enabled, coherent_geometry, inventory,
+                    )
                 } else {
                     self.full(node, influence, false)
                 },
@@ -906,6 +1338,10 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
                 self.full_stage_observed(node, influence, |stage| stage_observer(stage))
             } else if OBSERVE {
                 self.full_detailed_observed(node, influence, false, |details| full_observer(details))
+            } else if QHOOK {
+                self.full_impl_prepare::<false, true, _, _, _>(
+                    node, influence, false, |_| {}, |_| {}, prepare_enabled, coherent_geometry, inventory,
+                )
             } else {
                 self.full(node, influence, false)
             }
@@ -1143,13 +1579,13 @@ mod tests {
         let mut evaluator = Evaluator::<true>::new(&first);
         let mut first_node = Node::root(first, &evaluator.root);
         evaluator.full(&mut first_node, &first_map, false);
-        let retained = evaluator.pawns.select(&first, &first_map).structure;
+        let retained = evaluator.pawns.as_mut().unwrap().select(&first, &first_map).structure;
         let before = evaluator.stats;
         let mut node = Node::root(collision, &evaluator.root);
         evaluator.fresh_detailed_observed(&mut node, &collision_map, false, |_| {});
         assert_eq!(evaluator.stats.pawn_reuses, before.pawn_reuses);
         assert_eq!(evaluator.stats.pawn_replacements, before.pawn_replacements + 1);
-        let after = evaluator.pawns.select(&collision, &collision_map);
+        let after = evaluator.pawns.as_mut().unwrap().select(&collision, &collision_map);
         assert!(after.reused);
         assert_eq!(after.structure, retained);
         assert_ne!(after.structure, pawn_structure::fresh(&collision, &collision_map, [1024; 2]));
@@ -1223,7 +1659,7 @@ mod tests {
             assert_eq!(evaluator.stats.fast, before.fast + u64::from(D));
             // A fast probe/populate on the different current identity would have
             // evicted this same-group first entry. It must still be an exact hit.
-            assert!(evaluator.pawns.select(&first, &first_map).reused);
+            assert!(evaluator.pawns.as_mut().unwrap().select(&first, &first_map).reused);
             assert_eq!(evaluator.fast(&node, false), evaluation);
             let mut repeated = None;
             evaluator.fast_detailed_observed(&node, false, |details| repeated = Some(details));
@@ -1242,3 +1678,26 @@ mod child_preparation_tests;
 #[cfg(test)]
 #[path = "evaluator/lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+#[path = "evaluator/colors_tests.rs"]
+mod colors_tests;
+#[cfg(test)]
+#[path = "evaluator/colors_lifecycle_tests.rs"]
+mod colors_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "evaluator/owner_inventory_tests.rs"]
+mod owner_inventory_tests;
+
+#[cfg(test)]
+#[path = "evaluator/q_inventory_tests.rs"]
+mod q_inventory_tests;
+
+#[cfg(test)]
+#[path = "evaluator/activation_tests.rs"]
+mod activation_tests;
+
+#[cfg(test)]
+#[path = "evaluator/cache_peer_tests.rs"]
+mod cache_peer_tests;

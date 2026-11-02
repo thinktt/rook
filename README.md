@@ -29,6 +29,15 @@ saved-auditor CPU-mask failure remains recorded alongside the passing corrected
 read-only audit, with no native/merge repeat. The prior three-thread options below
 remain preserved and remain the reference for three-thread use.
 
+The [exact75-input source integration](experiments/multicore-feasibility/cache-peer-research-integration/README.md)
+is now this research worktree's engine source. Default execution remains one
+thread; four-thread use is opt-in with `--threads=4 --owner-local-inventory
+--q-owner-local-inventory --tt-prefetch`, capped by permitted CPU affinity.
+No defaults, feature behavior or cache-failure semantics changed during copying.
+A fresh build from this path is a new artifact, not the checked450e binary.
+[Build identity guidance](docs/production-build.md) separates research artifacts
+from the preserved serial release recipes.
+
 **This worktree is the deterministic multicore research branch.** The retained
 three-thread performance reference is `9287c579`, own profile `84c8606e`, with
 `--tt-prefetch` and both inventory hooks. Its

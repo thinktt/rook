@@ -55,3 +55,8 @@ pub(crate) mod branch_journal;
 
 #[cfg(feature = "child-preparation")]
 pub(crate) mod child_preparation;
+
+pub(crate) mod colors_worker;
+
+mod pawn_chain;
+mod cache_peer_worker;

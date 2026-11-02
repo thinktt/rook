@@ -5,7 +5,7 @@
 //! The separate development node budget returns an error, never a partial score.
 
 pub use crate::engine::Search as Quiescence;
-use crate::evaluator::{EvalStats, EvaluationStage, Evaluator, Node, Retained};
+use crate::evaluator::{EvalStats, EvaluationStage, Node, Retained};
 use crate::history::SearchHistory;
 use crate::movegen;
 #[cfg(test)]
@@ -17,6 +17,10 @@ use crate::types::{Move, MoveKind, PieceKind};
 
 const PLIES: usize = 64;
 pub const FIDELITY: &str = "retained-neutral-evaluation-quiescence-v2";
+
+#[cfg(test)]
+#[path = "quiescence/q_inventory_tests.rs"]
+mod q_inventory_tests;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
@@ -131,13 +135,12 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
     /// Begin one fresh ordinary-search lifetime and fully evaluate its root.
     /// This preparation's relation work is excluded by `search_subtree`.
     pub fn prepare_root(&mut self, position: Position) -> Node {
-        let worker_scope = self.evaluator.full_worker_scope();
-        let result = (|| {
-            self.clear_geometry_permission();
-            self.prepare_root_with_influence(position).0
-        })();
-        Evaluator::<DIAGNOSTICS>::finish_full_worker_scope(worker_scope);
-        result
+        self.prepare_root_activated(position)
+    }
+
+    pub(crate) fn prepare_root_body(&mut self, position: Position) -> Node {
+        self.clear_geometry_permission();
+        self.prepare_root_with_influence(position).0
     }
 
     pub(crate) fn prepare_root_with_influence(
@@ -172,13 +175,14 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
         entry: Entry,
         limits: Limits,
     ) -> Result<Outcome, Stopped> {
-        let worker_scope = self.evaluator.full_worker_scope();
-        let result = (|| {
-            self.begin_sequence(limits);
-            self.continue_subtree(node, history, entry)
-        })();
-        Evaluator::<DIAGNOSTICS>::finish_full_worker_scope(worker_scope);
-        result
+        self.search_subtree_activated(node, history, entry, limits)
+    }
+
+    pub(crate) fn search_subtree_body(
+        &mut self, node: &mut Node, history: &mut SearchHistory, entry: Entry, limits: Limits,
+    ) -> Result<Outcome, Stopped> {
+        self.begin_sequence(limits);
+        self.continue_subtree(node, history, entry)
     }
 
     /// Observe a selected subtree with caller-owned typed storage. Parent retained
@@ -187,20 +191,22 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
         &mut self, node: &mut Node, history: &mut SearchHistory,
         entry: Entry, limits: Limits, parent_retained: &Retained, observer: &mut O,
     ) -> Result<Outcome, Stopped> {
-        let worker_scope = self.evaluator.full_worker_scope();
-        let result = (|| {
-            self.clear_geometry_permission();
-            assert!((1..PLIES).contains(&entry.ply));
-            assert_eq!(entry.ply, history.search_ply());
-            assert!(entry.iteration_depth >= 1 && entry.target >= 0);
-            assert!(-10000 <= entry.lower && entry.lower < entry.upper && entry.upper <= 10000);
-            self.begin_sequence(limits);
-            let parent = if O::ENABLED { O::parent(parent_retained) } else { O::Parent::default() };
-            let score = self.visit_q_impl(node, history, entry, None, false, parent, observer)?;
-            Ok(self.outcome(entry.ply, score))
-        })();
-        Evaluator::<DIAGNOSTICS>::finish_full_worker_scope(worker_scope);
-        result
+        self.search_subtree_observed_activated(node, history, entry, limits, parent_retained, observer)
+    }
+
+    pub(crate) fn search_subtree_observed_body<O: Observer>(
+        &mut self, node: &mut Node, history: &mut SearchHistory,
+        entry: Entry, limits: Limits, parent_retained: &Retained, observer: &mut O,
+    ) -> Result<Outcome, Stopped> {
+        self.clear_geometry_permission();
+        assert!((1..PLIES).contains(&entry.ply));
+        assert_eq!(entry.ply, history.search_ply());
+        assert!(entry.iteration_depth >= 1 && entry.target >= 0);
+        assert!(-10000 <= entry.lower && entry.lower < entry.upper && entry.upper <= 10000);
+        self.begin_sequence(limits);
+        let parent = if O::ENABLED { O::parent(parent_retained) } else { O::Parent::default() };
+        let score = self.visit_q_impl(node, history, entry, None, false, parent, observer)?;
+        Ok(self.outcome(entry.ply, score))
     }
 
     /// Start the measured/search-work segment without clearing shared pawns.
@@ -225,18 +231,19 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
         history: &mut SearchHistory,
         entry: Entry,
     ) -> Result<Outcome, Stopped> {
-        let worker_scope = self.evaluator.full_worker_scope();
-        let result = (|| {
-            self.clear_geometry_permission();
-            assert!((1..PLIES).contains(&entry.ply));
-            assert_eq!(entry.ply, history.search_ply());
-            assert!(entry.iteration_depth >= 1 && entry.target >= 0);
-            assert!(-10000 <= entry.lower && entry.lower < entry.upper && entry.upper <= 10000);
-            let score = self.visit_q(node, history, entry, None, false)?;
-            Ok(self.outcome(entry.ply, score))
-        })();
-        Evaluator::<DIAGNOSTICS>::finish_full_worker_scope(worker_scope);
-        result
+        self.continue_subtree_activated(node, history, entry)
+    }
+
+    pub(crate) fn continue_subtree_body(
+        &mut self, node: &mut Node, history: &mut SearchHistory, entry: Entry,
+    ) -> Result<Outcome, Stopped> {
+        self.clear_geometry_permission();
+        assert!((1..PLIES).contains(&entry.ply));
+        assert_eq!(entry.ply, history.search_ply());
+        assert!(entry.iteration_depth >= 1 && entry.target >= 0);
+        assert!(-10000 <= entry.lower && entry.lower < entry.upper && entry.upper <= 10000);
+        let score = self.visit_q(node, history, entry, None, false)?;
+        Ok(self.outcome(entry.ply, score))
     }
 
     pub(crate) fn visit_q(
@@ -248,6 +255,14 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
         replies_available: bool,
     ) -> Result<i32, Stopped> {
         self.visit_q_impl(node, history, entry, checked, replies_available, (), &mut NoTrace)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_visit_q_observed_body<O: Observer>(
+        &mut self, node: &mut Node, history: &mut SearchHistory, entry: Entry,
+        checked: Option<bool>, replies: bool, parent: O::Parent, observer: &mut O,
+    ) -> Result<i32, Stopped> {
+        self.visit_q_impl(node, history, entry, checked, replies, parent, observer)
     }
 
     fn visit_q_impl<O: Observer>(
@@ -263,7 +278,7 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
             self.charge_node(history)?;
             let ply = entry.ply;
             self.pv_len[ply] = 0;
-            let position = node.position;
+            let position = &node.position;
             let checked = checked.unwrap_or_else(|| movegen::in_check(&position, position.side));
             if O::ENABLED {
                 frame = observer.enter(&position, entry, history.previous_move(),
@@ -286,21 +301,30 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
 
             let mut influence = None;
             let coherent_geometry = self.geometry_permission();
+            // This activation alone owns any early tactical row. A prior node,
+            // reused reply list or discarded preparation grants no later lease.
+            let mut q_inventory_prepared = false;
             let mut lower = entry.lower;
             let (mut best, standing, evaluation_upper) = if checked {
                 (-10000, -10000, 10000)
             } else {
-                let value = if O::ENABLED {
+                let selected = if O::ENABLED {
                     self.evaluator.select_noncheck_stages_observed(
                         node, lower, entry.upper, entry.capture_exception, &mut influence,
                         |stage| observer.stage(stage),
                     )
                 } else {
-                    self.evaluator.select_noncheck_for_search(
+                    let (selected, prepared) = self.evaluator.select_noncheck_q_inventory(
                         node, lower, entry.upper, entry.capture_exception, &mut influence,
-                        coherent_geometry,
-                    )
-                }.evaluation;
+                        coherent_geometry, !replies_available, &mut self.candidates[ply],
+                    );
+                    q_inventory_prepared = prepared;
+                    selected
+                };
+                #[cfg(test)]
+                q_inventory_tests::record_selection(ply, q_inventory_prepared,
+                    &self.candidates[ply], selected.initially_full, selected.refreshed);
+                let value = selected.evaluation;
                 if DIAGNOSTICS {
                     self.stats.late_endgame_evaluations += u64::from(value.late_endgame_applied);
                 }
@@ -313,6 +337,9 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
                 (value.score, value.score, value.upper)
             };
 
+            // Evaluation mutates retained state only. Borrow the unchanged
+            // position after that mutable selection, through the child loop.
+            let position = &node.position;
             if checked {
                 if replies_available {
                     if DIAGNOSTICS {
@@ -321,8 +348,13 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
                 } else {
                     movegen::generate_legal(&position, &mut self.candidates[ply]);
                 }
-            } else {
+            } else if !q_inventory_prepared {
                 tactical::generate_for_search(&position, &mut self.candidates[ply], coherent_geometry);
+            }
+            #[cfg(test)]
+            if !checked {
+                q_inventory_tests::record_demand(ply, q_inventory_prepared,
+                    &self.candidates[ply], self.stats.generated);
             }
             let count = self.candidates[ply].len;
             if DIAGNOSTICS {
@@ -348,7 +380,7 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
             #[cfg(feature = "branch-transactions")]
             if let (Some(sink), Some(input)) = (order_journal, order_input) {
                 sink.record(crate::branch_journal::Event::OrderQ {
-                    position,
+                    position: *position,
                     input,
                     expected: self.candidates[ply].as_slice().to_vec(),
                 });
@@ -416,8 +448,19 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
                     if DIAGNOSTICS {
                         self.stats.projections += 1;
                     }
-                    let (checking, double_check) =
-                        movegen::check_routes_bits(&projected, enemy_king, position.side, movement.to());
+                    let reuse_checkers = coherent_geometry && !DIAGNOSTICS && !O::ENABLED
+                        && !cfg!(any(feature = "branch-transactions", feature = "child-preparation"));
+                    #[cfg(test)]
+                    let reuse_checkers = reuse_checkers && !q_checker_handoff_tests::force_fallback();
+                    let (checking, double_check, projected_checkers) = if reuse_checkers {
+                        let checkers = movegen::projected_checkers_bits(&projected, enemy_king, position.side);
+                        let (checking, double_check) = checkers.flags(movement.to());
+                        (checking, double_check, Some(checkers))
+                    } else {
+                        let (checking, double_check) = movegen::check_routes_bits(
+                            &projected, enemy_king, position.side, movement.to());
+                        (checking, double_check, None)
+                    };
                     child_checked = Some(checking);
                     // Every quiet item from the non-check producer checks directly;
                     // retain this screen explicitly for the composed policy.
@@ -444,10 +487,13 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
                                 if DIAGNOSTICS {
                                     self.stats.reply_probes += 1;
                                 }
-                                let replies = movegen::legal_replies_up_to_two(
-                                    &child.position,
-                                    &mut self.candidates[ply + 1],
-                                );
+                                let replies = if let Some(checkers) = projected_checkers {
+                                    movegen::legal_replies_up_to_two_with_projected(
+                                        &child.position, &mut self.candidates[ply + 1], checkers)
+                                } else {
+                                    movegen::legal_replies_up_to_two(
+                                        &child.position, &mut self.candidates[ply + 1])
+                                };
                                 if replies > 1 {
                                     history.pop();
                                     continue;
@@ -931,3 +977,7 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "quiescence/q_checker_handoff_tests.rs"]
+pub(crate) mod q_checker_handoff_tests;
