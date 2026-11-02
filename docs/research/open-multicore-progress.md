@@ -52,8 +52,16 @@ A separate76-input paired-ray prototype replaces opposite-direction geometry
 with subtraction/byte-swap and a2KiB rank table while retaining the original
 outer builder/accumulator. Parent source review finds no contradiction; numeric
 and compiler evidence remain missing. Neither prototype is combined or adopted.
-Imp3 holds all build/native/compiler work for its independent timing window;
-BMI1 will receive the first serialized compiler admission after release.
+During an operational release gap, BMI1 completes21 focused checks and one
+generic build39fcf15d; its actual body has8 BLSI/9 ANDN sites. A tail-jump-only
+checker rejected a real call/return wrapper. Exact saved ABI review establishes
+original output-pointer forwarding with8Bsave/CALL/RET and no128B map copy;
+original exit1 remains authoritative beside the corrected saved audit, complete
+at265.923s under the original900s. Nothing was rebuilt or retested. Source/tool
+preparation for one matched72-life screen is selected, with actual-engine
+environment binding; no timing or speed claim follows. Imp3 again holds all
+build/native/compiler work for its repaired independent timing window. Paired
+geometry remains source-only and unbuilt; no combined variant is selected.
 
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers

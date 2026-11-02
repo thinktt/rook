@@ -53,3 +53,22 @@ rank lookup. Its76-input map is source-ready58f8d9ce, also unbuilt. It retains
 the original outer builder and accumulator without the BMI1 selector. Keep
 these candidates isolated; BMI1 receives the first compiler admission after
 resource release, and no paired compiler/timing lane is selected yet.
+
+The [numeric/compiler admission](../../experiments/multicore-feasibility/bmi1-influence-admission/report.md)
+now passes21 focused executions and one generic build39fcf15d. Actual BMI1
+production has8 BLSI/9 ANDN/0 BLSMSK sites, with no hot detection or generic
+detour. The original checker/pipeline exit1 is preserved: it rejected a
+call/return wrapper because it required a tail jump. Exact saved-code review
+shows original RDI/RSI forwarding, an8B RBX save and no128B map temporary/copy.
+The separate corrected saved audit completes at265.923s of the original900s,
+without a test/build/binutils repeat or source change. Extra CALL/RET and
+indirect dispatch costs remain unpriced; static instruction counts are not
+speed measurements.
+
+Select source/tool preparation for one unchanged six-config72-life screen
+(retained generic1/4, matching generic1/4 and BMI1/4) on original35/08/43.
+Actual engine environment must be bound before first input; labels and unit
+injection alone do not prove per-life configuration. Keep old/new common drift,
+CPU/RSS, all readiness sampling and the existing one-thread CPU/wall rejection
+guard. No new build/PGO/observer, benchmark row census, timing execution or
+source adoption is authorized while Imp3 holds the machine.
