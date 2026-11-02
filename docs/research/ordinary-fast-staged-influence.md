@@ -3,6 +3,20 @@
 No implementation, counter, build, profile or engine run is selected here. This
 read-only assessment is disjoint from the frozen cache-peer own-PGO campaign.
 
+The preferred reserve is now lazy **whole-color rows**, rather than per-byte
+plane gathers. Extract the native per-color fill into shared code; build the
+complete enemy row first and the own row only at its first actual support query.
+Keep the partial backing map private and publish Some only after completing both
+rows for FULL. This avoids eight-plane gathers and requires no unsafe access,
+intermediate row allocation or duplicate producer. Any attacked own nonking
+piece still demands the own row even if its relation is favorable. Only a
+successful FAST exit with no such support query removes producer work; failed
+or both-row trials pay added guards/layout costs. Enemy-first order can also
+change locality. No implementation or native lane is selected yet.
+[Concrete refinement](/home/legolas/agent-memos/imp2-lazy-color-influence-design-20261102.md).
+The earlier per-byte alternative and historical bounds below remain context,
+not the selected prototype design or a saving forecast.
+
 In current CCC ordinary.rs:790–823, the sole post-TT/pre-FULL return is the admitted
 FAST trial reaching upper. FAST itself needs no Influence. After the eligibility
 and score gates, king_pressure reads current enemy normalized bytes at up to eight
