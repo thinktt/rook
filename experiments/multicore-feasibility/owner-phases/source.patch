@@ -1,0 +1,811 @@
+--- a/src/bin/rook2.rs
++++ b/src/bin/rook2.rs
+@@ -70,0 +71,11 @@
++    // This isolated research image reports one owner-thread diagnostic per
++    // search. The ordinary protocol and the retained production image are separate.
++    let phase_mode = match std::env::var("ROOK2_OWNER_PHASE_MODE") {
++        Ok(mode) if mode == "off" => rook2::owner_phase::Mode::Off,
++        Ok(mode) if mode == "counters" => rook2::owner_phase::Mode::Counters,
++        Ok(mode) if mode == "timed" => rook2::owner_phase::Mode::Timed,
++        Err(std::env::VarError::NotPresent) => rook2::owner_phase::Mode::Off,
++        _ => return Err(Failure::Message("rook2: invalid ROOK2_OWNER_PHASE_MODE\n".into())),
++    };
++    rook2::owner_phase::init(phase_mode)
++        .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
+@@ -174,0 +186,4 @@
++    if let Some(path) = std::env::var_os("ROOK2_OWNER_PHASE_REPORT") {
++        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
++        writeln!(file, "{}", rook2::owner_phase::snapshot().to_json())?;
++    }
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -49,0 +50,3 @@
++        // Counts actual constructors, including Q screening; this is not an
++        // entered-edge count or evidence of removable physical copies.
++        let ticket = crate::owner_phase::begin(crate::owner_phase::Family::Child);
+@@ -84 +87 @@
+-        Self {
++        let child = Self {
+@@ -91 +94,3 @@
+-        }
++        };
++        crate::owner_phase::end(ticket);
++        child
+@@ -95 +100,2 @@
+-        Self {
++        let ticket = crate::owner_phase::begin(crate::owner_phase::Family::NullChild);
++        let child = Self {
+@@ -101 +107,3 @@
+-        }
++        };
++        crate::owner_phase::end(ticket);
++        child
+@@ -679,0 +688 @@
++                let ticket = crate::owner_phase::begin(crate::owner_phase::Family::CoherentMap);
+@@ -680,0 +690 @@
++                crate::owner_phase::end(ticket);
+@@ -1265,0 +1276,62 @@
++    #[test]
++    fn owner_phase_coherent_and_supplied_map_routing() {
++        use crate::owner_phase::{self, Family, Mode};
++        let position = Position::from_fen(START).unwrap();
++        let scalar = Influence::build(&position);
++        for mode in [Mode::Off, Mode::Counters, Mode::Timed] {
++            let mut evaluator = Evaluator::<false>::new(&position);
++            owner_phase::init(mode).unwrap();owner_phase::begin_search();
++            for _ in 0..256 {
++                let mut scratch = None;
++                assert_eq!(*evaluator.ensure_influence_for_search(&position, &mut scratch, true), scalar);
++                // Existing current-node map stays authoritative and is not rebuilt.
++                assert_eq!(*evaluator.ensure_influence_for_search(&position, &mut scratch, true), scalar);
++            }
++            let mut supplied = Some(Influence {profiles: [[37;64],[91;64]]});
++            let expected = supplied;
++            assert_eq!(*evaluator.ensure_influence_for_search(&position, &mut supplied, true), expected.unwrap());
++            assert_eq!(supplied, expected);
++            let mut untrusted = None;
++            assert_eq!(*evaluator.ensure_influence_for_search(&position, &mut untrusted, false), scalar);
++            let r = owner_phase::snapshot();let f = r.families[Family::CoherentMap.index()];
++            assert_eq!(f.calls, if mode == Mode::Off {0} else {256});
++            assert_eq!(f.time.samples, if mode == Mode::Timed {1} else {0});
++            assert_eq!(r.errors, 0);
++        }
++        owner_phase::init(Mode::Off).unwrap();
++    }
++
++    #[test]
++    fn owner_phase_child_and_null_preserve_native_results() {
++        use crate::owner_phase::{self, Family, Mode};
++        for fen in [START, "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
++            "7k/P7/8/8/8/8/7p/K7 w - - 0 1", "7k/8/8/3pP3/8/8/8/K7 w - d6 0 1"] {
++            let position = Position::from_fen(fen).unwrap();
++            let root = RootContext::neutral(&position);
++            let mut parent = Node::root(position, &root);
++            parent.retained.positional=29;parent.retained.pawn_progress=-17;parent.retained.age=255;
++            let saved = parent;
++            let mut moves = MoveList::new();generate_legal(&position, &mut moves);
++            assert!(!moves.as_slice().is_empty());
++            owner_phase::init(Mode::Off).unwrap();
++            let expected: Vec<_> = moves.as_slice().iter().map(|&m|parent.child(&root,m)).collect();
++            let null = parent.null_child();
++            for mode in [Mode::Counters,Mode::Timed] {
++                owner_phase::init(mode).unwrap();owner_phase::begin_search();
++                for call in 0..256 {
++                    let index=call % moves.len;
++                    assert_eq!(parent.child(&root,moves.moves[index]),expected[index]);
++                    assert_eq!(parent.null_child(),null);
++                }
++                let report=owner_phase::snapshot();assert_eq!(report.errors,0);
++                for family in [Family::Child,Family::NullChild] {
++                    let f=report.families[family.index()];assert_eq!(f.calls,256);
++                    assert_eq!(f.time.samples,if mode==Mode::Timed {1}else{0});
++                }
++                assert_eq!(parent,saved);assert_eq!(null.position,position.null_child());
++                assert_eq!(null.retained.age,0);
++            }
++        }
++        owner_phase::init(Mode::Off).unwrap();
++    }
++
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -59,0 +60 @@
++pub mod owner_phase;
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -885,11 +885,16 @@
+-        tactical::order_by(&mut self.candidates[p], &mut self.ordering, |movement| {
+-            policy::priority(
+-                &position,
+-                &self.evaluator.root,
+-                map,
+-                &self.learning,
+-                p,
+-                remembered.move_hint,
+-                movement,
+-            )
+-        });
++        tactical::order_by_for_search(
++            &mut self.candidates[p], &mut self.ordering,
++            crate::owner_phase::Family::OrdinaryScore,
++            crate::owner_phase::Family::OrdinaryPermutation,
++            |movement| {
++                policy::priority(
++                    &position,
++                    &self.evaluator.root,
++                    map,
++                    &self.learning,
++                    p,
++                    remembered.move_hint,
++                    movement,
++                )
++            },
++        );
+--- /dev/null
++++ b/src/owner_phase.rs
+@@ -0,0 +1,383 @@
++//! Fixed-capacity owner-thread diagnostic derivative; never c242 attribution.
++//! Tickets own scalars only. No observer borrow crosses a numerical operation,
++//! callback, or recursive entry. Only selected nonrecursive leaf spans are timed.
++//! CLOCK_MONOTONIC wall brackets include interruption and clock overhead; the
++//! cold raw-bracket distribution is reported, never mechanically subtracted.
++
++use std::cell::{Cell, RefCell};
++use std::fmt::Write;
++
++pub const STRIDE: u64 = 256;
++pub const FAMILY_COUNT: usize = 9;
++pub const INVENTORY_LIMIT: usize = 512;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Mode { Off, Counters, Timed }
++impl Mode {
++    fn name(self) -> &'static str {
++        match self { Self::Off=>"off",Self::Counters=>"counters",Self::Timed=>"timed" }
++    }
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(usize)]
++pub enum Family {
++    CoherentMap, Child, NullChild, TtProbe, TtStore,
++    OrdinaryScore, OrdinaryPermutation, QScore, QPermutation,
++}
++impl Family {
++    pub const fn index(self) -> usize { self as usize }
++    pub const ALL: [Self; FAMILY_COUNT] = [Self::CoherentMap,Self::Child,
++        Self::NullChild,Self::TtProbe,Self::TtStore,Self::OrdinaryScore,
++        Self::OrdinaryPermutation,Self::QScore,Self::QPermutation];
++    pub const fn name(self) -> &'static str {
++        match self {
++            Self::CoherentMap=>"coherent_map",Self::Child=>"child",Self::NullChild=>"null_child",
++            Self::TtProbe=>"tt_probe",Self::TtStore=>"tt_store",
++            Self::OrdinaryScore=>"ordinary_score",Self::OrdinaryPermutation=>"ordinary_permutation",
++            Self::QScore=>"q_score",Self::QPermutation=>"q_permutation",
++        }
++    }
++}
++#[derive(Clone, Copy, Debug)]
++#[repr(u64)]
++pub enum Error {
++    Overflow=1, Clock=2, Overlap=4, Ticket=8, InventoryLimit=16,
++    Lifecycle=32, Outcome=64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Distribution {
++    pub samples: u64, pub total_ns: u64, pub min_ns: u64, pub max_ns: u64,
++    /// Bin=floor(log2(max(duration_ns,1))); bin0 includes zero and one ns.
++    pub histogram: [u64;64],
++}
++impl Distribution {
++    const EMPTY: Self=Self { samples:0,total_ns:0,min_ns:0,max_ns:0,histogram:[0;64] };
++    fn add(&mut self, elapsed:u64) -> bool {
++        let first=self.samples==0;
++        let mut ok=bump(&mut self.samples,1);
++        ok &= bump(&mut self.total_ns,elapsed);
++        if first || elapsed<self.min_ns {self.min_ns=elapsed;}
++        self.max_ns=self.max_ns.max(elapsed);
++        ok &= bump(&mut self.histogram[elapsed.max(1).ilog2() as usize],1);
++        ok
++    }
++    fn json(&self) -> String {
++        format!("{{\"samples\":{},\"total_ns\":{},\"min_ns\":{},\"max_ns\":{},\"histogram\":{:?}}}",
++            self.samples,self.total_ns,self.min_ns,self.max_ns,self.histogram)
++    }
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FamilyStats {
++    pub calls:u64, pub selected:u64, pub rejected:u64, pub time:Distribution,
++    pub inventory_calls:u64, pub inventory_total:u64, pub inventory_max:u64,
++    /// Bin0=empty; bin1=1; bin2=2..3; ... bin10=512 (and invalid larger inputs).
++    pub inventory_histogram:[u64;11],
++}
++impl FamilyStats {
++    const EMPTY:Self=Self { calls:0,selected:0,rejected:0,time:Distribution::EMPTY,
++        inventory_calls:0,inventory_total:0,inventory_max:0,inventory_histogram:[0;11] };
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Selected {
++    pub depth:u8,pub root_index:usize,pub score:i32,pub search_units:u64,
++    pub elapsed_cs:u32,pub movement:Option<u16>,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SearchOutcome {
++    pub n:u64,pub r:u64,pub completed_mask:u64,pub last_iteration_depth:u8,
++    pub stop_point:&'static str,pub stop_depth:u8,pub stop_root_index:Option<usize>,
++    pub stop_reason:&'static str,pub stop_elapsed_cs:u32,
++    pub selected:Option<Selected>,pub publications:usize,
++}
++#[derive(Clone, Debug)]
++pub struct Report {
++    pub mode:Mode,pub initialized:bool,pub closed:bool,pub owner_tid:i32,
++    pub errors:u64,pub bracket:Distribution,pub families:[FamilyStats;FAMILY_COUNT],
++    pub outcome:Option<SearchOutcome>,
++}
++impl Report {
++    const EMPTY:Self=Self { mode:Mode::Off,initialized:false,closed:false,owner_tid:0,
++        errors:0,bracket:Distribution::EMPTY,families:[FamilyStats::EMPTY;FAMILY_COUNT],outcome:None };
++    pub fn valid(&self) -> bool {
++        self.initialized && self.closed && self.outcome.is_some() && self.errors==0
++    }
++    /// Cold serialization; never called in a timed leaf or while a ticket is open.
++    pub fn to_json(&self) -> String {
++        let mut out=format!("{{\"schema\":\"rook2-owner-phases-v1\",\"mode\":\"{}\",\"initialized\":{},\"closed\":{},\"owner_tid\":{},\"stride\":{},\"errors\":{},\"valid\":{},\"bracket\":{},\"families\":[",
++            self.mode.name(),self.initialized,self.closed,self.owner_tid,STRIDE,self.errors,self.valid(),self.bracket.json());
++        for (index,family) in Family::ALL.into_iter().enumerate() {
++            if index!=0 {out.push(',');}
++            let s=&self.families[index];
++            write!(out,"{{\"name\":\"{}\",\"calls\":{},\"selected\":{},\"rejected\":{},\"time\":{},\"inventory_calls\":{},\"inventory_total\":{},\"inventory_max\":{},\"inventory_histogram\":{:?}}}",
++                family.name(),s.calls,s.selected,s.rejected,s.time.json(),s.inventory_calls,
++                s.inventory_total,s.inventory_max,s.inventory_histogram).unwrap();
++        }
++        out.push_str("],\"outcome\":");
++        if let Some(s)=self.outcome {
++            write!(out,"{{\"N\":{},\"R\":{},\"completedIterationsMask\":{},\"lastIterationDepth\":{},\"stopPoint\":\"{}\",\"stopDepth\":{},\"stopRootIndex\":{},\"stopReason\":{},\"stopElapsedCs\":{},\"selected\":",
++                s.n,s.r,s.completed_mask,s.last_iteration_depth,s.stop_point,s.stop_depth,
++                number(s.stop_root_index),quote(s.stop_reason),s.stop_elapsed_cs).unwrap();
++            if let Some(c)=s.selected {
++                write!(out,"{{\"depth\":{},\"rootIndex\":{},\"score\":{},\"searchUnits\":{},\"elapsedCs\":{},\"move\":{}}}",
++                    c.depth,c.root_index,c.score,c.search_units,c.elapsed_cs,number(c.movement)).unwrap();
++            } else {out.push_str("null");}
++            write!(out,",\"publications\":{}}}",s.publications).unwrap();
++        } else {out.push_str("null");}
++        out.push('}');out
++    }
++}
++fn number<T:std::fmt::Display>(value:Option<T>) -> String {
++    value.map_or_else(||"null".into(),|v|v.to_string())
++}
++fn quote(text:&str) -> String {
++    let mut out=String::from("\"");
++    for c in text.chars() {
++        match c {'"'=>out.push_str("\\\""),'\\'=>out.push_str("\\\\"),
++            c if c<' '=>write!(out,"\\u{:04x}",c as u32).unwrap(),c=>out.push(c)}
++    }
++    out.push('"');out
++}
++fn bump(value:&mut u64,amount:u64) -> bool {
++    if let Some(next)=value.checked_add(amount) {*value=next;true}
++    else {*value=u64::MAX;false}
++}
++struct State {
++    report:Report, active:Option<(u64,Family)>, next_token:u64,
++    initial_errors:u64, started:bool,
++}
++impl State {
++    const EMPTY:Self=Self {report:Report::EMPTY,active:None,next_token:0,initial_errors:0,started:false};
++    fn flag(&mut self,error:Error) {self.report.errors|=error as u64;}
++    fn open(&mut self,family:Family,inventory:Option<usize>) -> Ticket {
++        let stats=&mut self.report.families[family.index()];
++        let mut arithmetic_ok=bump(&mut stats.calls,1);
++        let selected=self.report.mode==Mode::Timed && stats.calls%STRIDE==0;
++        if let Some(len)=inventory {
++            let size=len as u64;
++            arithmetic_ok &= bump(&mut stats.inventory_calls,1);
++            arithmetic_ok &= bump(&mut stats.inventory_total,size);
++            stats.inventory_max=stats.inventory_max.max(size);
++            let bin=if len==0 {0}else{(size.ilog2() as usize+1).min(10)};
++            arithmetic_ok &= bump(&mut stats.inventory_histogram[bin],1);
++        }
++        if selected {arithmetic_ok &= bump(&mut stats.selected,1);}
++        if !arithmetic_ok {self.flag(Error::Overflow);}
++        if inventory.is_some_and(|n|n>INVENTORY_LIMIT) {self.flag(Error::InventoryLimit);}
++        if self.active.is_some() {
++            self.flag(Error::Overlap);
++            if selected && !bump(&mut self.report.families[family.index()].rejected,1) {
++                self.flag(Error::Overflow);
++            }
++            return Ticket::inactive(family);
++        }
++        if !selected {return Ticket::inactive(family);}
++        let Some(token)=self.next_token.checked_add(1) else {
++            self.flag(Error::Overflow);
++            if !bump(&mut self.report.families[family.index()].rejected,1) {self.flag(Error::Overflow);}
++            return Ticket::inactive(family);
++        };
++        self.next_token=token;self.active=Some((token,family));
++        Ticket {family,token,start:0,_owner:std::marker::PhantomData}
++    }
++    fn close(&mut self,ticket:Ticket,elapsed:Option<u64>,error:Option<Error>) {
++        if ticket.token==0 {if let Some(e)=error {self.flag(e);}return;}
++        if self.active!=Some((ticket.token,ticket.family)) {self.flag(Error::Ticket);return;}
++        self.active=None;
++        if let Some(e)=error {self.flag(e);}
++        let stats=&mut self.report.families[ticket.family.index()];
++        let ok=if let Some(ns)=elapsed {stats.time.add(ns)}else{bump(&mut stats.rejected,1)};
++        if !ok {self.flag(Error::Overflow);}
++    }
++}
++thread_local! {
++    // Helpers never initialize/activate this observer; OFF enters no RefCell.
++    static ACTIVE_MODE:Cell<Mode>=const {Cell::new(Mode::Off)};
++    static STATE:RefCell<State>=const {RefCell::new(State::EMPTY)};
++}
++#[repr(C)]
++struct Timespec {seconds:std::ffi::c_long,nanoseconds:std::ffi::c_long}
++extern "C" {
++    fn clock_gettime(clock:i32,time:*mut Timespec)->i32;
++    fn gettid()->i32;
++}
++fn monotonic() -> Option<u64> {
++    let mut t=Timespec {seconds:0,nanoseconds:0};
++    // Linux CLOCK_MONOTONIC; no allocations and no observer borrow is held.
++    if unsafe {clock_gettime(1,&mut t)}!=0 || t.seconds<0 || !(0..1_000_000_000).contains(&t.nanoseconds) {return None;}
++    (t.seconds as u64).checked_mul(1_000_000_000)?.checked_add(t.nanoseconds as u64)
++}
++/// Owned linear ticket: deliberately neither Copy nor Clone. Dropping without
++/// end/reject leaves active state, detected by the next span/close/reset.
++#[must_use]
++pub struct Ticket {
++    family:Family,token:u64,start:u64,
++    // A ticket cannot be sent to a helper thread or shared between threads.
++    _owner:std::marker::PhantomData<*mut ()>,
++}
++impl Ticket {
++    fn inactive(family:Family)->Self {
++        Self {family,token:0,start:0,_owner:std::marker::PhantomData}
++    }
++    pub fn sampled(&self)->bool {self.token!=0}
++    /// Sampled ordering may initialize its fixed temporary array first. Restart
++    /// excludes that setup while retaining the original call/selection counts.
++    pub fn restart(mut self)->Self {
++        if self.sampled() {
++            if let Some(now)=monotonic() {self.start=now;}
++            else {
++                let family=self.family;
++                STATE.with(|s|s.borrow_mut().close(self,None,Some(Error::Clock)));
++                return Self::inactive(family);
++            }
++        }
++        self
++    }
++}
++pub fn begin(family:Family)->Ticket {begin_inner(family,None)}
++pub fn begin_inventory(family:Family,len:usize)->Ticket {begin_inner(family,Some(len))}
++fn begin_inner(family:Family,len:Option<usize>)->Ticket {
++    if ACTIVE_MODE.with(Cell::get)==Mode::Off {return Ticket::inactive(family);}
++    let ticket=STATE.with(|s|s.borrow_mut().open(family,len));
++    ticket.restart()
++}
++pub fn end(ticket:Ticket) {
++    if !ticket.sampled() {return;}
++    let elapsed=monotonic().and_then(|stop|stop.checked_sub(ticket.start));
++    let error=if elapsed.is_none() {Some(Error::Clock)}else{None};
++    STATE.with(|s|s.borrow_mut().close(ticket,elapsed,error));
++}
++pub fn reject(ticket:Ticket,error:Error) {
++    // Even an unsampled inventory limit invalidates the derivative evidence.
++    STATE.with(|s|s.borrow_mut().close(ticket,None,Some(error)));
++}
++/// Cold, before any search. Bracket calibration deliberately runs in all modes.
++/// Initialization leaves observation inactive until begin_search().
++pub fn init(mode:Mode)->Result<(),&'static str> {
++    let active=STATE.with(|s|s.borrow().active.is_some());
++    if active {
++        STATE.with(|s|s.borrow_mut().flag(Error::Lifecycle));
++        return Err("owner phase init with active ticket");
++    }
++    ACTIVE_MODE.with(|m|m.set(Mode::Off));
++    let mut bracket=Distribution::EMPTY;let mut errors=0;
++    for _ in 0..STRIDE {
++        match monotonic().and_then(|a|monotonic().and_then(|b|b.checked_sub(a))) {
++            Some(elapsed)=>if !bracket.add(elapsed) {errors|=Error::Overflow as u64;},
++            None=>errors|=Error::Clock as u64,
++        }
++    }
++    STATE.with(|s| {
++        let mut s=s.borrow_mut();let next=s.next_token;
++        *s=State::EMPTY;s.next_token=next;s.initial_errors=errors;
++        s.report.mode=mode;s.report.initialized=true;s.report.owner_tid=unsafe {gettid()};
++        s.report.bracket=bracket;s.report.errors=errors;
++    });
++    if errors!=0 {Err("owner phase cold clock/calibration failure")}else{Ok(())}
++}
++pub fn begin_search() {
++    let mode=STATE.with(|s| {
++        let mut s=s.borrow_mut();
++        let lifecycle=!s.report.initialized || s.active.is_some() || (s.started && !s.report.closed);
++        s.report.families=[FamilyStats::EMPTY;FAMILY_COUNT];s.report.outcome=None;s.report.closed=false;
++        s.report.errors=s.initial_errors;s.active=None;s.started=true;
++        if lifecycle {s.flag(Error::Lifecycle);}
++        s.report.mode
++    });
++    ACTIVE_MODE.with(|m|m.set(mode));
++}
++/// Capture original native scalars, including OFF mode. No expected values or
++/// fixture data enter the engine. The observer closes before cold serialization.
++pub fn finish_search(outcome:&crate::timed::Outcome) {
++    ACTIVE_MODE.with(|m|m.set(Mode::Off));
++    let mut mask=0_u64;let mut bad_mask=false;
++    for i in outcome.iterations.iter().filter(|i|i.complete) {
++        if let Some(bit)=1_u64.checked_shl(i.depth as u32) {
++            if mask&bit!=0 {bad_mask=true;}mask|=bit;
++        } else {bad_mask=true;}
++    }
++    let stop=&outcome.stop;
++    let meta=SearchOutcome {n:stop.work.charged_search_units,r:stop.work.charged_relation_queries,
++        completed_mask:mask,last_iteration_depth:outcome.iterations.last().map_or(0,|i|i.depth),
++        stop_point:match stop.point {crate::timed::Point::Root=>"root",crate::timed::Point::Iteration=>"iteration",crate::timed::Point::Poll=>"poll"},
++        stop_depth:stop.depth,stop_root_index:stop.root_index,stop_reason:stop.reason,
++        stop_elapsed_cs:stop.elapsed_cs,selected:outcome.result.as_ref().map(|c|Selected {
++            depth:c.depth,root_index:c.root_index,score:c.score,search_units:c.search_id,
++            elapsed_cs:c.elapsed_cs,movement:c.pv.first().map(|m|m.0)}),publications:outcome.publications.len()};
++    STATE.with(|s| {
++        let mut s=s.borrow_mut();
++        if !s.started || s.report.closed || s.active.is_some() {s.flag(Error::Lifecycle);}
++        if bad_mask {s.flag(Error::Outcome);}
++        s.active=None;s.report.outcome=Some(meta);s.report.closed=true;
++    });
++}
++pub fn snapshot()->Report {STATE.with(|s|s.borrow().report.clone())}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn stride_modes_reset_and_bounds() {
++        for mode in [Mode::Off,Mode::Counters,Mode::Timed] {
++            init(mode).unwrap();begin_search();
++            for call in 1..=512 {
++                let ticket=begin_inventory(Family::OrdinaryScore,call%513);
++                assert_eq!(ticket.sampled(),mode==Mode::Timed && call as u64%STRIDE==0);
++                end(ticket);
++            }
++            let r=snapshot();let f=r.families[Family::OrdinaryScore.index()];
++            assert_eq!(r.bracket.samples,STRIDE);assert_eq!(r.errors,0);
++            assert_eq!(f.calls,if mode==Mode::Off {0}else{512});
++            assert_eq!(f.inventory_calls,f.calls);
++            assert_eq!(f.selected,if mode==Mode::Timed {2}else{0});
++            assert_eq!(f.time.samples,f.selected);
++            assert_eq!(f.time.histogram.iter().sum::<u64>(),f.time.samples);
++            assert_eq!(f.inventory_histogram.iter().sum::<u64>(),f.inventory_calls);
++            assert_eq!(f.inventory_max,if mode==Mode::Off {0}else{512});
++            begin_search();assert_eq!(snapshot().families[Family::OrdinaryScore.index()].calls,0);
++            assert_ne!(snapshot().errors&Error::Lifecycle as u64,0);
++        }
++        init(Mode::Off).unwrap();
++    }
++    #[test]
++    fn overlap_rejection_and_saturation_are_sticky() {
++        init(Mode::Timed).unwrap();begin_search();
++        for _ in 1..STRIDE {end(begin(Family::Child));}
++        let ticket=begin(Family::Child);assert!(ticket.sampled());
++        end(begin(Family::NullChild));end(ticket);
++        assert_ne!(snapshot().errors&Error::Overlap as u64,0);
++        STATE.with(|s|s.borrow_mut().report.families[Family::Child.index()].calls=u64::MAX);
++        end(begin(Family::Child));
++        assert_ne!(snapshot().errors&Error::Overflow as u64,0);
++        init(Mode::Timed).unwrap();begin_search();
++        for _ in 1..STRIDE {end(begin(Family::Child));}
++        let ticket=begin(Family::Child);reject(ticket,Error::InventoryLimit);
++        let r=snapshot();let f=r.families[Family::Child.index()];
++        assert_eq!((f.selected,f.time.samples,f.rejected),(1,0,1));
++        assert_ne!(r.errors&Error::InventoryLimit as u64,0);
++        let mut distribution=Distribution::EMPTY;
++        distribution.add(u64::MAX);
++        assert!(!distribution.add(1));assert_eq!(distribution.total_ns,u64::MAX);
++        init(Mode::Off).unwrap();
++    }
++    #[test]
++    fn cold_outcome_and_stop_close() {
++        use crate::quiescence::Work;
++        let outcome=crate::timed::Outcome { seed:7,initial_candidates:vec![],iterations:vec![
++            crate::timed::Iteration {depth:1,complete:true,steps:vec![]}],checks:vec![],
++            stop:crate::timed::Stop {point:crate::timed::Point::Poll,depth:2,root_index:Some(3),
++                work:Work {charged_search_units:12,charged_relation_queries:19},elapsed_cs:5,
++                pending:None,reason:"test\"stop"},result:Some(crate::timed::Capture {
++                depth:1,root_index:2,score:-3,pv:vec![crate::types::Move(123)],search_id:11,elapsed_cs:4}),
++            publications:vec![],ledger:crate::work_clock::Ledger::with_origin(0),stats:Default::default(),
++            evaluations:Default::default()};
++        init(Mode::Off).unwrap();begin_search();finish_search(&outcome);
++        let r=snapshot();assert!(r.valid());let meta=r.outcome.unwrap();
++        assert_eq!((meta.n,meta.r,meta.completed_mask),(12,19,2));
++        assert_eq!(meta.selected.unwrap().movement,Some(123));
++        assert!(r.to_json().contains("test\\\"stop"));
++        end(begin(Family::Child));assert_eq!(snapshot().families[Family::Child.index()].calls,0);
++        finish_search(&outcome);assert!(!snapshot().valid());
++        init(Mode::Off).unwrap();
++    }
++}
+--- a/src/quiescence.rs
++++ b/src/quiescence.rs
+@@ -370 +370 @@
+-            tactical::order_with_scratch(
++            tactical::order_for_search(
+--- a/src/remembered.rs
++++ b/src/remembered.rs
+@@ -206,0 +207,3 @@
++        // The caller has already formed Store/Query and computed its group.
++        // Observe this one native mutation, including each original early exit.
++        let phase = crate::owner_phase::begin(crate::owner_phase::Family::TtStore);
+@@ -223,0 +227 @@
++            crate::owner_phase::end(phase);
+@@ -232,0 +237 @@
++            crate::owner_phase::end(phase);
+@@ -245,0 +251 @@
++        crate::owner_phase::end(phase);
+@@ -248,0 +255,3 @@
++        // group_for and Query construction precede this scope. It includes
++        // remaining_depth and the actual probe, including native record changes.
++        let phase = crate::owner_phase::begin(crate::owner_phase::Family::TtProbe);
+@@ -259,0 +269 @@
++            crate::owner_phase::end(phase);
+@@ -271,0 +282 @@
++        crate::owner_phase::end(phase);
+@@ -332,0 +344,49 @@
++    }
++
++    #[test]
++    fn owner_phase_tt_observation_preserves_results_and_all_record_fields() {
++        use crate::owner_phase::{self, Family, Mode};
++        fn exercise(mode: Mode) -> (Vec<ProbeResult>, Vec<(u32, i16, i16, u16, u8, u8)>, u8, [u64; 6]) {
++            owner_phase::init(mode).unwrap();
++            owner_phase::begin_search();
++            let mut table = RememberedTable::with_groups(2);
++            let mut probes = Vec::new();
++            for index in 0..256 {
++                let mut entry = store(index % 7 + 1, (index % 11 + 1) as i32,
++                    if index % 17 == 0 { 9007 } else if index % 19 == 0 { -9007 } else { index as i32 - 128 });
++                entry.query.group = index as usize % 2;
++                entry.move_hint = Some(movement("e2", "e4", MoveKind::Ordinary));
++                entry.quiet_mate_checked = index % 2 == 0;
++                table.store(entry);
++                let mut recent = entry;
++                recent.query.target -= 2;
++                table.store(recent);
++                let mut actual_query = query(entry.query.identity, entry.query.target + 9, -100, 100);
++                actual_query.group = entry.query.group;
++                probes.push(table.probe(actual_query));
++                actual_query.identity = 99;
++                probes.push(table.probe(actual_query));
++                if index % 64 == 63 { table.clear(); }
++            }
++            let fields = table.groups.iter().flat_map(|group| group.records.iter()).map(|r|
++                (r.identity, r.score, r.depth, r.endpoints, r.flags, r.generation)).collect();
++            let report = owner_phase::snapshot();
++            assert_eq!(report.errors, 0);
++            let probe = &report.families[Family::TtProbe.index()];
++            let store = &report.families[Family::TtStore.index()];
++            let counts = [probe.calls, probe.selected, probe.time.samples,
++                          store.calls, store.selected, store.time.samples];
++            assert_eq!(probe.rejected, 0);
++            assert_eq!(store.rejected, 0);
++            owner_phase::init(Mode::Off).unwrap();
++            (probes, fields, table.generation, counts)
++        }
++        let baseline = exercise(Mode::Off);
++        assert!(baseline.0.iter().any(|result| result.score == Some(9007)));
++        assert_eq!(baseline.3, [0; 6]);
++        for mode in [Mode::Counters, Mode::Timed] {
++            let observed = exercise(mode);
++            assert_eq!((&observed.0, &observed.1, observed.2), (&baseline.0, &baseline.1, baseline.2));
++            let selected = if matches!(mode, Mode::Timed) { 2 } else { 0 };
++            assert_eq!(observed.3, [512, selected, selected, 512, selected, selected]);
++        }
+--- a/src/tactical.rs
++++ b/src/tactical.rs
+@@ -337,0 +338,75 @@
++/// Private Q search admission. Public/custom ordering retains the original path.
++pub(crate) fn order_for_search(
++    position: &Position,
++    context: &RootContext,
++    history: &[[[u32; 64]; 6]; 2],
++    list: &mut MoveList,
++    workspace: &mut OrderingScratch,
++) {
++    order_by_for_search(
++        list, workspace,
++        crate::owner_phase::Family::QScore,
++        crate::owner_phase::Family::QPermutation,
++        |movement| preference(position, context, history, movement),
++    );
++}
++
++/// Only the private ordinary/Q callers supply pure current-parent priorities.
++/// Each enabled family counts this inventory once; matching strides select the
++/// scoring and ordered mechanics of the same call. OFF/counters/unsampled calls
++/// invoke the original order_by with the original callback exactly once.
++pub(crate) fn order_by_for_search(
++    list: &mut MoveList,
++    workspace: &mut OrderingScratch,
++    score_family: crate::owner_phase::Family,
++    permutation_family: crate::owner_phase::Family,
++    priority_for: impl FnMut(Move) -> u32,
++) {
++    use crate::owner_phase::{self, Error};
++    let score = owner_phase::begin_inventory(score_family, list.len);
++    if list.len > MOVE_CAPACITY {
++        owner_phase::reject(score, Error::InventoryLimit);
++        let permutation = owner_phase::begin_inventory(permutation_family, list.len);
++        owner_phase::reject(permutation, Error::InventoryLimit);
++        // Observation failure never substitutes a result or a different search
++        // decision. The original operation keeps its original invalid-input behavior.
++        order_by(list, workspace, priority_for);
++    } else if score.sampled() {
++        order_by_sampled(list, workspace, priority_for, score, permutation_family);
++    } else {
++        owner_phase::end(score);
++        let permutation = owner_phase::begin_inventory(permutation_family, list.len);
++        order_by(list, workspace, priority_for);
++        owner_phase::end(permutation);
++    }
++}
++
++// Keep the temporary array in the sampled callee, rather than adding a 2KiB
++// stack object to every off/unsampled search ordering call.
++#[inline(never)]
++fn order_by_sampled(
++    list: &mut MoveList,
++    workspace: &mut OrderingScratch,
++    mut priority_for: impl FnMut(Move) -> u32,
++    score: crate::owner_phase::Ticket,
++    permutation_family: crate::owner_phase::Family,
++) {
++    use crate::owner_phase;
++    let mut scores = [0u32; MOVE_CAPACITY];
++    let score = score.restart();
++    for (index, &movement) in list.as_slice().iter().enumerate() {
++        scores[index] = priority_for(movement);
++    }
++    owner_phase::end(score);
++    let mut index = 0;
++    let permutation = owner_phase::begin_inventory(permutation_family, list.len);
++    // Native <=1 partition/reversal, gap6/1 permutation and final copies remain
++    // in order_by. The mechanics scope also includes precomputed-key delivery.
++    order_by(list, workspace, |_| {
++        let priority = scores[index];
++        index += 1;
++        priority
++    });
++    owner_phase::end(permutation);
++}
++
+@@ -389,0 +465,116 @@
++    }
++
++    fn prime_order_sample(score: crate::owner_phase::Family, permutation: crate::owner_phase::Family) {
++        let mut empty = MoveList::new();
++        let mut workspace = OrderingScratch::new();
++        for _ in 0..255 {
++            order_by_for_search(&mut empty, &mut workspace, score, permutation,
++                |_| panic!("empty inventory requested a priority"));
++        }
++    }
++
++    #[test]
++    fn owner_phase_order_modes_keep_callback_order_and_native_permutation() {
++        use crate::owner_phase::{self, Family, Mode};
++        for (score, permutation) in [(Family::OrdinaryScore, Family::OrdinaryPermutation),
++                                     (Family::QScore, Family::QPermutation)] {
++            for (mode, sampled) in [(Mode::Off, false), (Mode::Counters, false),
++                                    (Mode::Timed, false), (Mode::Timed, true)] {
++                for len in [0, 1, 7, 19, MOVE_CAPACITY] {
++                    owner_phase::init(mode).unwrap();
++                    owner_phase::begin_search();
++                    if sampled { prime_order_sample(score, permutation); }
++                    let mut input = MoveList::new();
++                    for index in 0..len { input.push(Move(index as u16 + 1)); }
++                    let key = |movement: Move| match movement.0 % 7 {
++                        0 => 0, 1 => 1, 2 => 2, 3 => u32::MAX, n => n as u32,
++                    };
++                    let mut expected = input.clone();
++                    order_by(&mut expected, &mut OrderingScratch::new(), key);
++                    let mut actual = input.clone();
++                    let mut called = Vec::new();
++                    order_by_for_search(&mut actual, &mut OrderingScratch::new(), score, permutation,
++                        |movement| { called.push(movement); key(movement) });
++                    assert_eq!(called, input.as_slice(), "mode/sample/length={mode:?}/{sampled}/{len}");
++                    assert_eq!(actual.as_slice(), expected.as_slice());
++                    let report = owner_phase::snapshot();
++                    assert_eq!(report.errors, 0);
++                    for family in [score, permutation] {
++                        let stats = &report.families[family.index()];
++                        let calls = if matches!(mode, Mode::Off) { 0 } else if sampled { 256 } else { 1 };
++                        assert_eq!(stats.calls, calls);
++                        assert_eq!(stats.inventory_calls, calls);
++                        let observed_len = if matches!(mode, Mode::Off) { 0 } else { len as u64 };
++                        assert_eq!(stats.inventory_total, observed_len);
++                        assert_eq!(stats.inventory_max, observed_len);
++                        assert_eq!(stats.selected, u64::from(sampled));
++                        assert_eq!(stats.time.samples, u64::from(sampled));
++                        assert_eq!(stats.rejected, 0);
++                    }
++                    owner_phase::init(Mode::Off).unwrap();
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn owner_phase_order_uses_current_parent_inputs_and_learning() {
++        use crate::influence::Influence;
++        use crate::ordinary_policy::{self, Learning};
++        use crate::owner_phase::{self, Family, Mode};
++        for fen in ["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++                    "4k3/P2r4/8/3pP3/8/8/8/4K3 w - d6 0 1"] {
++            let position = pos(fen);
++            let root = RootContext::neutral(&position);
++            let map = Influence::build(&position);
++            let mut input = MoveList::new();
++            generate_legal(&position, &mut input);
++            assert!(input.len > 2);
++            let mut learning = Learning::default();
++            for round in 0..2 {
++                // The second ordering observes changed CURRENT learning, as
++                // later native visits do; no priorities survive between calls.
++                for (index, movement) in input.as_slice().iter().enumerate() {
++                    let mover = position.board[movement.from().0 as usize];
++                    learning.history[mover.color().index()][mover.kind().index()][movement.to().0 as usize] =
++                        (index as u32 + round) % 4;
++                }
++                learning.killers[3] = [input.moves[round as usize], Move::NONE];
++                learning.total = round;
++                let before = (learning.history, learning.killers, learning.total);
++                let root_before = (root.side, root.phase, root.counts, root.values, root.squares, root.average_depth);
++                let position_before = position;
++                let map_before = map;
++                let hint = Some(input.moves[2]);
++                let keys: Vec<u32> = input.as_slice().iter().map(|&movement|
++                    ordinary_policy::priority(&position, &root, &map, &learning, 3, hint, movement)).collect();
++                let mut expected = input.clone();
++                order_by(&mut expected, &mut OrderingScratch::new(), |movement|
++                    ordinary_policy::priority(&position, &root, &map, &learning, 3, hint, movement));
++                owner_phase::init(Mode::Timed).unwrap();
++                owner_phase::begin_search();
++                prime_order_sample(Family::OrdinaryScore, Family::OrdinaryPermutation);
++                let mut actual = input.clone();
++                let mut called = Vec::new();
++                order_by_for_search(&mut actual, &mut OrderingScratch::new(),
++                    Family::OrdinaryScore, Family::OrdinaryPermutation, |movement| {
++                        let key = ordinary_policy::priority(&position, &root, &map, &learning, 3, hint, movement);
++                        called.push((movement, key));
++                        key
++                    });
++                assert_eq!(called, input.as_slice().iter().copied().zip(keys).collect::<Vec<_>>());
++                assert_eq!(actual.as_slice(), expected.as_slice());
++                let mut expected_q = input.clone();
++                order_with_scratch(&position, &root, &learning.history, &mut expected_q, &mut OrderingScratch::new());
++                prime_order_sample(Family::QScore, Family::QPermutation);
++                let mut actual_q = input.clone();
++                order_for_search(&position, &root, &learning.history, &mut actual_q, &mut OrderingScratch::new());
++                assert_eq!(actual_q.as_slice(), expected_q.as_slice());
++                assert_eq!((learning.history, learning.killers, learning.total), before);
++                assert_eq!((root.side, root.phase, root.counts, root.values, root.squares, root.average_depth), root_before);
++                assert_eq!(position, position_before);
++                assert_eq!(map, map_before);
++                assert_eq!(owner_phase::snapshot().errors, 0);
++                owner_phase::init(Mode::Off).unwrap();
++            }
++        }
+--- a/src/timed.rs
++++ b/src/timed.rs
+@@ -512,0 +513 @@
++        crate::owner_phase::begin_search();
+@@ -555 +556 @@
+-        Ok(Outcome {
++        let outcome = Outcome {
+@@ -566 +567,3 @@
+-        })
++        };
++        crate::owner_phase::finish_search(&outcome);
++        Ok(outcome)

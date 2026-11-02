@@ -1,0 +1,555 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -26,6 +26,8 @@
+ # Disabled in normal engine builds.
+ branch-transactions = []
+ child-preparation = []
++# Owner-only direct-demand observation; no worker or speculative producer.
++depth3-packet-census = []
+ 
+ [[bin]]
+ name = "rook2-branch-tx"
+diff --git a/src/bin/rook2.rs b/src/bin/rook2.rs
+--- a/src/bin/rook2.rs
++++ b/src/bin/rook2.rs
+@@ -76,6 +76,8 @@
+     let mut owner_local_inventory = false;
+     let mut q_owner_local_inventory = false;
+     let mut tt_prefetch = false;
++    #[cfg(feature = "depth3-packet-census")]
++    let mut depth3_packet_census = false;
+     #[cfg(feature = "child-preparation")]
+     let mut child_budget = None;
+     for option in std::env::args().skip(1) {
+@@ -94,6 +96,8 @@
+             "--owner-local-inventory" => owner_local_inventory = true,
+             "--q-owner-local-inventory" => q_owner_local_inventory = true,
+             "--tt-prefetch" => tt_prefetch = true,
++            #[cfg(feature = "depth3-packet-census")]
++            "--depth3-packet-census" => depth3_packet_census = true,
+             _ if option.starts_with("--threads=") => {
+                 requested_threads = thread_request(&option["--threads=".len()..])?;
+             }
+@@ -117,6 +121,15 @@
+     #[cfg(feature = "child-preparation")]
+     if let Some(budget)=child_budget {session.set_child_preparation_budget(budget)
+         .map_err(|message|Failure::Message(message))?;}
++    #[cfg(feature = "depth3-packet-census")]
++    if depth3_packet_census {
++        if inspect_threads || inspect_color_layout {return Err(Failure::Message("census requires a normal wire life\n".into()));}
++        #[cfg(feature = "child-preparation")]
++        if child_budget.is_some() {return Err(Failure::Message("census cannot enable speculative child preparation\n".into()));}
++        let path = std::env::var_os("ROOK2_DEPTH3_PACKET_REPORT").ok_or_else(|| Failure::Message("census report path required\n".into()))?;
++        if !std::path::Path::new(&path).is_absolute() {return Err(Failure::Message("census report path must be absolute\n".into()));}
++        rook2::depth3_packet_census::enable().map_err(Failure::Message)?;
++    }
+     if inspect_color_layout {
+         println!("{}", session.colors_layout_projection().map_err(Failure::Message)?);
+         return Ok(());
+@@ -171,6 +184,13 @@
+             writeln!(file,"{stats}")?;
+         } else {writeln!(errors,"CHILD_PREPARATION_STATS {stats}")?;}
+     }
++    #[cfg(feature = "depth3-packet-census")]
++    if depth3_packet_census {
++        let report = session.finish_depth3_packet_census().map_err(Failure::Message)?;
++        let path = std::env::var_os("ROOK2_DEPTH3_PACKET_REPORT").ok_or_else(|| Failure::Message("census report path missing\n".into()))?;
++        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
++        writeln!(file, "{report}")?;
++    }
+     if let Some(path) = std::env::var_os("ROOK2_COLORS_REPORT") {
+         let report = session.finish_colors_report().map_err(Failure::Message)?;
+         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+diff --git a/src/depth3_packet_census.rs b/src/depth3_packet_census.rs
+--- /dev/null
++++ b/src/depth3_packet_census.rs
+@@ -0,0 +1,200 @@
++//! One owner-only depth3 reservation, three move identities, no producer.
++//! N/R distances are logical work, never timestamps, readiness or saved time.
++use crate::{position::Position, quiescence::Work, types::{Move,MoveKind,PieceKind}};
++use std::{cell::{Cell,RefCell},fmt::Write,marker::PhantomData,rc::Rc};
++pub const PACKET:usize=3;
++pub const STATE_CAP_BYTES:usize=16*1024;
++pub const REPORT_CAP_BYTES:usize=64*1024;
++thread_local! {
++    static ON:Cell<bool>=const{Cell::new(false)};
++    static LEVEL:Cell<usize>=const{Cell::new(0)};
++    static EVAL:Cell<Option<usize>>=const{Cell::new(None)};
++    static POINT_N:Cell<u64>=const{Cell::new(0)};
++    static IIO:Cell<usize>=const{Cell::new(0)};
++    static OVERFLOW:Cell<bool>=const{Cell::new(false)};
++    static STATE:RefCell<State>=RefCell::new(State::default());
++}
++fn on()->bool {ON.with(Cell::get)}
++fn level()->usize {LEVEL.with(Cell::get)}
++fn add(to:&mut u64,n:u64){*to=to.checked_add(n).unwrap_or_else(||{OVERFLOW.with(|x|x.set(true));u64::MAX});}
++fn delta(after:Work,before:Work)->Work {
++    let sub=|a:u64,b:u64|a.checked_sub(b).unwrap_or_else(||{OVERFLOW.with(|x|x.set(true));0});
++    Work{charged_search_units:sub(after.charged_search_units,before.charged_search_units),charged_relation_queries:sub(after.charged_relation_queries,before.charged_relation_queries)}
++}
++fn bucket(n:u64)->usize {if n==0 {0}else{(64-n.leading_zeros() as usize).min(63)}}
++macro_rules! counts {($($name:ident),* $(,)?)=>{
++    #[derive(Clone,Debug,Default,PartialEq,Eq)] pub struct Counts {$(pub $name:u64,)*}
++    impl Counts {fn json(&self,out:&mut String){out.push('{');$(write!(out,"\"{}\":{},",stringify!($name),self.$name).unwrap();)*out.pop();out.push('}');}}
++}}
++counts!(epochs,attempted,admitted,ancestor_excluded,insufficient,duplicate_candidates,
++    completed,partial_stops,unwound,selected,entered,untouched,untouched_cutoff,untouched_normal,untouched_partial,
++    cutoff_parents,first_map,first_full,full_after_coherent_map,entered_no_map,entered_no_full,
++    first_child_groups,first_child_partial_groups,first_child_direct_maps,first_child_direct_full,
++    retry_attempts_reserved,selected_retry_attempts,first_child_retries,retry_maps,retry_full,
++    iio_entries_reserved,parent_iio_entries,iio_maps,iio_full,unselected_direct_maps,unselected_direct_full,descendant_maps,descendant_full,
++    duplicate_selected_entries,direct_unwound,errors);
++#[derive(Clone,Debug,PartialEq,Eq)] pub struct Series {pub count:u64,pub sum_n:u64,pub sum_r:u64,pub min_n:u64,pub max_n:u64,pub n:[u64;64],pub r:[u64;64]}
++impl Default for Series {fn default()->Self {Self{count:0,sum_n:0,sum_r:0,min_n:0,max_n:0,n:[0;64],r:[0;64]}}}
++impl Series {
++    fn push(&mut self,v:Work){let n=v.charged_search_units;let r=v.charged_relation_queries;
++        if self.count==0 {self.min_n=n;}else{self.min_n=self.min_n.min(n);}self.max_n=self.max_n.max(n);
++        add(&mut self.count,1);add(&mut self.sum_n,n);add(&mut self.sum_r,r);add(&mut self.n[bucket(n)],1);add(&mut self.r[bucket(r)],1);
++    }
++    fn json(&self)->String {format!("{{\"count\":{},\"sum_N\":{},\"sum_R\":{},\"min_N\":{},\"max_N\":{},\"N_log2\":{:?},\"R_log2\":{:?}}}",self.count,self.sum_n,self.sum_r,self.min_n,self.max_n,self.n,self.r)}
++}
++#[derive(Clone,Debug,Default,PartialEq,Eq)] pub struct Report {
++    pub enabled:bool,pub closed:bool,pub valid:bool,pub overflow:bool,pub counts:Counts,
++    pub map_full_joint:[u64;4],pub first_child:Series,pub map_lead:Series,pub full_lead:Series,
++}
++#[derive(Clone,Copy,Default)] struct Slot {movement:Option<Move>,entered:bool,map:bool,full:bool,paired:bool}
++struct Reservation {id:u64,parent:usize,baseline:Work,iio:usize,slots:[Slot;PACKET],complete:bool,cutoff:bool}
++#[derive(Clone,Copy)] struct Direct {id:u64,reservation:u64,expected:usize,slot:Option<usize>,first:bool,before:Work,retry:bool}
++#[derive(Default)] struct State {report:Report,reservation:Option<Reservation>,direct:Option<Direct>,next:u64}
++const _: () = assert!(std::mem::size_of::<State>()<=STATE_CAP_BYTES);
++fn error(s:&mut State){add(&mut s.report.counts.errors,1);}
++
++pub fn enable()->Result<(),String>{
++    if on()||level()!=0 {return Err("depth3 census already active or inside native frame".into());}
++    STATE.with(|s|*s.borrow_mut()=State::default());OVERFLOW.with(|x|x.set(false));ON.with(|x|x.set(true));Ok(())
++}
++pub fn disable()->Result<(),String>{
++    if level()!=0||STATE.with(|s|s.borrow().reservation.is_some()||s.borrow().direct.is_some()) {return Err("depth3 census has live guards".into());}
++    ON.with(|x|x.set(false));Ok(())
++}
++pub fn snapshot()->Report {STATE.with(|s|{let s=s.borrow();let mut r=s.report.clone();r.enabled=on();r.overflow=OVERFLOW.with(Cell::get);
++    r.closed=level()==0&&EVAL.with(Cell::get).is_none()&&s.reservation.is_none()&&s.direct.is_none();
++    let c=&r.counts;
++    r.valid=r.closed&&!r.overflow&&c.errors==0&&c.epochs==1&&c.parent_iio_entries==0&&c.duplicate_selected_entries==0&&
++        c.attempted==c.admitted+c.ancestor_excluded+c.insufficient&&c.selected==3*c.admitted&&
++        c.admitted==c.completed+c.partial_stops+c.unwound&&c.selected==c.entered+c.untouched&&
++        c.entered==r.map_full_joint.iter().sum::<u64>()&&c.first_map==r.map_full_joint[1]+r.map_full_joint[3]&&
++        c.first_full==r.map_full_joint[2]+r.map_full_joint[3]&&c.first_map==r.map_lead.count&&c.first_full==r.full_lead.count&&c.full_after_coherent_map<=c.first_full;
++    r})}
++pub fn finish(work:Work)->Result<String,String>{
++    let r=snapshot();if !r.enabled||!r.closed{return Err("depth3 census is disabled or has live guards".into());}
++    let mut out=String::new();write!(out,"{{\"schema\":\"rook2-depth3-packet-census-v1\",\"enabled\":true,\"owner_pid\":{},\"closed\":{},\"valid\":{},\"overflow\":{},\"state_bytes\":{},\"packet_capacity\":3,\"native_work\":{{\"N\":{},\"R\":{}}},\"counts\":",std::process::id(),r.closed,r.valid,r.overflow,std::mem::size_of::<State>(),work.charged_search_units,work.charged_relation_queries).unwrap();
++    r.counts.json(&mut out);write!(out,",\"map_full_joint\":{:?},\"first_child_group\":{},\"map_logical_lead\":{},\"full_logical_lead\":{},\"scope\":\"one lexical reservation; direct first attempt only; N/R lead is not time or readiness\"}}",r.map_full_joint,r.first_child.json(),r.map_lead.json(),r.full_lead.json()).unwrap();
++    if out.len()>REPORT_CAP_BYTES||std::mem::size_of::<State>()>STATE_CAP_BYTES{return Err("depth3 census cold bound".into());}
++    disable()?;Ok(out)
++}
++pub(crate) fn epoch(){if !on(){return;}STATE.with(|s|{let mut s=s.borrow_mut();if s.reservation.is_some()||s.direct.is_some()||level()!=0{error(&mut s);}add(&mut s.report.counts.epochs,1);});}
++
++/// Lexical native activation depth, without retaining frames or Search borrows.
++/// Ordinary-to-Q handoffs install only the Q frame, before its charge attempt.
++pub(crate) struct Frame {old:Option<usize>,_owner:PhantomData<Rc<()>>}
++impl Frame {pub(crate) fn enter()->Self {let old=if on(){let old=level();LEVEL.with(|x|x.set(old+1));Some(old)}else{None};Self{old,_owner:PhantomData}}}
++impl Drop for Frame {fn drop(&mut self){if let Some(old)=self.old{LEVEL.with(|x|x.set(old));}}}
++/// Installed only in the private ordinary/Q caller. Public evaluator callbacks
++/// outside that lexical activation cannot provide a demand observation.
++pub(crate) struct Evaluation {old:Option<(Option<usize>,u64)>}
++impl Evaluation {pub(crate) fn enter(work:Work)->Self {Self{old:if on(){let old=(EVAL.with(Cell::get),POINT_N.with(Cell::get));EVAL.with(|x|x.set(Some(level())));POINT_N.with(|x|x.set(work.charged_search_units));Some(old)}else{None}}}}
++impl Drop for Evaluation {fn drop(&mut self){if let Some((old,n))=self.old{EVAL.with(|x|x.set(old));POINT_N.with(|x|x.set(n));}}}
++
++pub(crate) struct Packet {id:Option<u64>,_owner:PhantomData<Rc<()>>}
++impl Packet {
++    pub(crate) fn begin(position:&Position,moves:&[Move],depth:i32,coherent:bool,work:Work)->Self {
++        let id=if on()&&depth==3&&coherent {STATE.with(|state|{let mut s=state.borrow_mut();add(&mut s.report.counts.attempted,1);
++            if s.reservation.is_some(){add(&mut s.report.counts.ancestor_excluded,1);return None;}
++            let mut selected=[Slot::default();PACKET];let mut len=0;
++            for &movement in moves.iter().skip(1){
++                if movement.kind()!=MoveKind::Ordinary{continue;}
++                let victim=position.board[movement.to().0 as usize];if !victim.is_empty()&&victim.kind()==PieceKind::King{continue;}
++                if moves.first()==Some(&movement)||selected[..len].iter().any(|slot|slot.movement==Some(movement)){add(&mut s.report.counts.duplicate_candidates,1);continue;}
++                selected[len].movement=Some(movement);len+=1;if len==PACKET{break;}
++            }
++            if len!=PACKET{add(&mut s.report.counts.insufficient,1);return None;}
++            add(&mut s.next,1);let id=s.next;add(&mut s.report.counts.admitted,1);add(&mut s.report.counts.selected,3);
++            s.reservation=Some(Reservation{id,parent:level(),baseline:work,iio:IIO.with(Cell::get),slots:selected,complete:false,cutoff:false});Some(id)
++        })}else{None};Self{id,_owner:PhantomData}
++    }
++    pub(crate) fn cutoff(&self){if let Some(id)=self.id{STATE.with(|s|{let mut s=s.borrow_mut();if let Some(r)=s.reservation.as_mut().filter(|r|r.id==id){r.cutoff=true;}else{error(&mut s);}});}}
++    pub(crate) fn complete(&self){if let Some(id)=self.id{STATE.with(|s|{let mut s=s.borrow_mut();if let Some(r)=s.reservation.as_mut().filter(|r|r.id==id){r.complete=true;}else{error(&mut s);}});}}
++}
++impl Drop for Packet {fn drop(&mut self){if let Some(id)=self.id{STATE.with(|state|{let mut s=state.borrow_mut();
++    let Some(r)=s.reservation.take()else{error(&mut s);return;};if r.id!=id{s.reservation=Some(r);error(&mut s);return;}
++    if s.direct.is_some(){error(&mut s);s.direct=None;}
++    let c=&mut s.report.counts;
++    if r.complete{add(&mut c.completed,1);}else if std::thread::panicking(){add(&mut c.unwound,1);}else{add(&mut c.partial_stops,1);}
++    if r.cutoff{add(&mut c.cutoff_parents,1);}
++    for slot in r.slots {if slot.entered {add(&mut c.entered,1);add(&mut c.entered_no_map,u64::from(!slot.map));add(&mut c.entered_no_full,u64::from(!slot.full));}
++        else {add(&mut c.untouched,1);add(if !r.complete{&mut c.untouched_partial}else if r.cutoff{&mut c.untouched_cutoff}else{&mut c.untouched_normal},1);}}
++    for slot in r.slots {if slot.entered{add(&mut s.report.map_full_joint[usize::from(slot.map)+2*usize::from(slot.full)],1);}}
++});}}}
++
++pub(crate) struct Child {id:Option<u64>}
++impl Child {
++    pub(crate) fn enter(movement:Move,index:usize,work:Work)->Self {Self{id:if on(){STATE.with(|state|{let mut s=state.borrow_mut();
++        let Some(r)=s.reservation.as_mut()else{return None;};if r.parent!=level(){return None;}
++        let slot=r.slots.iter().position(|slot|slot.movement==Some(movement));
++        if let Some(i)=slot{if r.slots[i].entered{add(&mut s.report.counts.duplicate_selected_entries,1);return None;}r.slots[i].entered=true;}
++        let reservation=r.id;add(&mut s.next,1);let id=s.next;
++        if s.direct.is_some(){error(&mut s);return None;}
++        s.direct=Some(Direct{id,reservation,expected:level()+1,slot,first:index==0,before:work,retry:false});Some(id)
++    })}else{None}}}
++    pub(crate) fn retry(&self){if on(){STATE.with(|state|{let mut s=state.borrow_mut();if s.reservation.is_some(){add(&mut s.report.counts.retry_attempts_reserved,1);}
++        if let Some(id)=self.id{if let Some(d)=s.direct.as_mut().filter(|d|d.id==id){d.retry=true;let (selected,first)=(d.slot.is_some(),d.first);
++            add(&mut s.report.counts.selected_retry_attempts,u64::from(selected));add(&mut s.report.counts.first_child_retries,u64::from(first));}else{error(&mut s);}}
++    });}}
++    pub(crate) fn finish(&mut self,work:Work,ok:bool){if let Some(id)=self.id.take(){STATE.with(|state|{let mut s=state.borrow_mut();
++        let Some(d)=s.direct.take()else{error(&mut s);return;};if d.id!=id{s.direct=Some(d);error(&mut s);return;}
++        if s.reservation.as_ref().is_none_or(|r|r.id!=d.reservation){error(&mut s);return;}
++        if d.first{add(&mut s.report.counts.first_child_groups,1);add(&mut s.report.counts.first_child_partial_groups,u64::from(!ok));s.report.first_child.push(delta(work,d.before));}
++    });}}
++}
++impl Drop for Child {fn drop(&mut self){if let Some(id)=self.id{STATE.with(|state|{let mut s=state.borrow_mut();if s.direct.is_some_and(|d|d.id==id){s.direct=None;add(&mut s.report.counts.direct_unwound,1);}else{error(&mut s);}});}}}
++
++pub(crate) struct Iio {old:Option<usize>}
++impl Iio {pub(crate) fn enter()->Self{let old=if on(){let old=IIO.with(Cell::get);IIO.with(|x|x.set(old+1));STATE.with(|state|{let mut s=state.borrow_mut();if let Some(r)=s.reservation.as_ref(){let parent=r.parent==level();add(&mut s.report.counts.iio_entries_reserved,1);add(&mut s.report.counts.parent_iio_entries,u64::from(parent));}});Some(old)}else{None};Self{old}}}
++impl Drop for Iio {fn drop(&mut self){if let Some(old)=self.old{IIO.with(|x|x.set(old));}}}
++pub(crate) fn coherent_map(queries:u64){demand(false,queries)}
++pub(crate) fn full(queries:u64){demand(true,queries)}
++fn demand(full:bool,queries:u64){
++    if !on()||EVAL.with(Cell::get)!=Some(level()){return;}
++    STATE.with(|state|{let mut s=state.borrow_mut();let Some(r)=s.reservation.as_ref()else{return;};
++        if IIO.with(Cell::get)>r.iio {add(if full{&mut s.report.counts.iio_full}else{&mut s.report.counts.iio_maps},1);return;}
++        let Some(d)=s.direct.filter(|d|d.expected==level()&&d.reservation==r.id)else{add(if full{&mut s.report.counts.descendant_full}else{&mut s.report.counts.descendant_maps},1);return;};
++        if d.retry{add(if full{&mut s.report.counts.retry_full}else{&mut s.report.counts.retry_maps},1);return;}
++        let Some(index)=d.slot else{
++            if d.first{add(if full{&mut s.report.counts.first_child_direct_full}else{&mut s.report.counts.first_child_direct_maps},1);}
++            else{add(if full{&mut s.report.counts.unselected_direct_full}else{&mut s.report.counts.unselected_direct_maps},1);}
++            return;};
++        let r=s.reservation.as_mut().unwrap();let slot=&mut r.slots[index];
++        let seen=if full{slot.full}else{slot.map};if seen{return;}
++        if full{slot.full=true;slot.paired=slot.map;}else{slot.map=true;}
++        let paired=slot.paired;let baseline=r.baseline;
++        let work=delta(Work{charged_search_units:POINT_N.with(Cell::get),charged_relation_queries:queries},baseline);
++        if full{add(&mut s.report.counts.first_full,1);add(&mut s.report.counts.full_after_coherent_map,u64::from(paired));s.report.full_lead.push(work);}
++        else{add(&mut s.report.counts.first_map,1);s.report.map_lead.push(work);}
++    });
++}
++#[cfg(test)] mod tests {
++    use super::*;
++    #[test] fn depth3_packet_fixed_storage_and_cold_report_are_bounded(){
++        assert!(std::mem::size_of::<State>()<=STATE_CAP_BYTES);enable().unwrap();epoch();
++        let text=finish(Work::default()).unwrap();assert!(text.len()<REPORT_CAP_BYTES);assert!(text.contains("\"valid\":true"));
++    }
++    #[test] fn depth3_packet_identity_eligibility_and_demand_isolation(){
++        use crate::types::Square;
++        let p=Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
++        let m=|a,b|Move::new(Square(a),Square(b),MoveKind::Ordinary);
++        // Deliberately supplied inventory fixture; no reachability claim.
++        let first=m(8,16);let target=m(6,21);
++        let moves=[first,m(12,60),first,m(12,28),m(11,27),target];
++        enable().unwrap();epoch();
++        {let _parent=Frame::enter();let packet=Packet::begin(&p,&moves,3,true,Work{charged_search_units:5,charged_relation_queries:1});
++            let mut child=Child::enter(target,99,Work{charged_search_units:6,charged_relation_queries:1});
++            {let _frame=Frame::enter();coherent_map(2);full(2); // no private-evaluation permission
++                let _evaluation=Evaluation::enter(Work{charged_search_units:10,charged_relation_queries:2});
++                coherent_map(2);full(2);coherent_map(2);full(2); // first demand only
++                {let _deeper=Frame::enter();let _evaluation=Evaluation::enter(Work{charged_search_units:11,charged_relation_queries:3});coherent_map(3);full(3);}}
++            child.retry();
++            {let _frame=Frame::enter();let _evaluation=Evaluation::enter(Work{charged_search_units:20,charged_relation_queries:4});coherent_map(4);full(4);}
++            child.finish(Work{charged_search_units:20,charged_relation_queries:4},true);packet.complete();}
++        let r=snapshot();assert!(r.valid&&r.closed);assert_eq!(r.counts.duplicate_candidates,1);
++        assert_eq!((r.counts.first_map,r.counts.first_full,r.counts.full_after_coherent_map),(1,1,1));
++        assert_eq!((r.counts.descendant_maps,r.counts.descendant_full),(1,1));
++        assert_eq!((r.counts.retry_maps,r.counts.retry_full),(1,1));
++        assert_eq!((r.map_lead.sum_n,r.map_lead.sum_r),(5,1));disable().unwrap();
++    }
++
++}
+diff --git a/src/evaluator.rs b/src/evaluator.rs
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -677,6 +677,8 @@
+             #[cfg(not(feature = "child-preparation"))]
+             let prepared: Option<Influence> = None;
+             *scratch = Some(if let Some(map)=prepared {map} else if coherent_geometry {
++                #[cfg(feature = "depth3-packet-census")]
++                crate::depth3_packet_census::coherent_map(self.stats.relation_queries);
+                 let map = Influence::build_coherent(position);
+                 #[cfg(test)]
+                 COHERENT_BUILDS.with(|count| count.set(count.get() + 1));
+@@ -809,6 +811,8 @@
+         &mut self, node: &Node, influence: &Influence, prepare_enabled: bool,
+         coherent: bool, inventory: H,
+     ) -> FullPrefix {
++        #[cfg(feature = "depth3-packet-census")]
++        crate::depth3_packet_census::full(self.stats.relation_queries);
+         let position = &node.position;
+         let phase = position.phase();
+         let material = self.root.material(position);
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -57,3 +57,6 @@
+ pub(crate) mod child_preparation;
+ 
+ pub(crate) mod colors_worker;
++
++#[cfg(feature = "depth3-packet-census")]
++pub mod depth3_packet_census;
+diff --git a/src/ordinary.rs b/src/ordinary.rs
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -747,6 +747,8 @@
+                 false,
+             );
+         }
++        #[cfg(feature = "depth3-packet-census")]
++        let _packet_frame = crate::depth3_packet_census::Frame::enter();
+         self.charge_node(history)?;
+         if DIAGNOSTICS {
+             self.stats.ordinary_nodes += 1;
+@@ -789,6 +791,8 @@
+         .adjustment;
+         let mut scratch = None;
+         let coherent_geometry = self.geometry_permission();
++        #[cfg(feature = "depth3-packet-census")]
++        let _packet_evaluation = crate::depth3_packet_census::Evaluation::enter(self.work());
+         if policy::fast_admitted(
+             &position,
+             previous.position,
+@@ -988,6 +992,9 @@
+         let _preparation_scope = if request.depth == 2 && coherent_geometry {
+             self.evaluator.prepare_children(&position, self.candidates[p].as_slice())
+         } else {None};
++        #[cfg(feature = "depth3-packet-census")]
++        let _packet = crate::depth3_packet_census::Packet::begin(
++            &position, self.candidates[p].as_slice(), request.depth, coherent_geometry, self.work());
+         let mut best = effective_lower;
+         let mut lower = request.lower;
+         // Main extensions depend on the complete inventory, whose contents do
+@@ -1073,6 +1080,8 @@
+                 if DIAGNOSTICS {
+                     self.stats.children += 1;
+                 }
++                #[cfg(feature = "depth3-packet-census")]
++                let mut _packet_child = crate::depth3_packet_census::Child::enter(movement, index, self.work());
+                 let returned = self.visit_ordinary_impl::<ALLOW_IIO>(&mut child, history, child_request, predecessor);
+                 let returned = match returned {
+                     Ok(value) => Ok(-value),
+@@ -1086,6 +1095,8 @@
+                                 self.stats.refreshed_scout_retries += 1;
+                             }
+                         }
++                        #[cfg(feature = "depth3-packet-census")]
++                        _packet_child.retry();
+                         self.visit_ordinary_impl::<ALLOW_IIO>(
+                             &mut child,
+                             history,
+@@ -1104,6 +1115,8 @@
+                     returned
+                 };
+                 history.pop();
++                #[cfg(feature = "depth3-packet-census")]
++                _packet_child.finish(self.work(), returned.is_ok());
+                 returned?
+             };
+             if score > best {
+@@ -1118,6 +1131,8 @@
+                         if DIAGNOSTICS {
+                             self.stats.cutoffs += 1;
+                         }
++                        #[cfg(feature = "depth3-packet-census")]
++                        _packet.cutoff();
+                         break;
+                     }
+                 }
+@@ -1127,6 +1142,8 @@
+                 if DIAGNOSTICS {
+                     self.stats.cutoffs += 1;
+                 }
++                #[cfg(feature = "depth3-packet-census")]
++                _packet.cutoff();
+                 break;
+             }
+             index += 1;
+@@ -1140,6 +1157,8 @@
+             self.learning.record(&position, p, request.depth, preferred);
+         }
+         self.store_ordinary(query, best, preferred, quiet_checked, true);
++        #[cfg(feature = "depth3-packet-census")]
++        _packet.complete();
+         Ok(best)
+     }
+ 
+@@ -1153,6 +1172,8 @@
+         checked: bool,
+         start: usize,
+     ) -> Result<(), Stopped> {
++        #[cfg(feature = "depth3-packet-census")]
++        let _packet_iio = crate::depth3_packet_census::Iio::enter();
+         if DIAGNOSTICS || !ALLOW_IIO {
+             if start == 0 {
+                 self.stats.iio_initial_phases += 1;
+@@ -1253,3 +1274,6 @@
+ #[cfg(test)]
+ #[path = "ordinary/owner_inventory_tests.rs"]
+ mod owner_inventory_tests;
++
++#[cfg(all(test, feature = "depth3-packet-census"))]
++mod depth3_packet_tests;
+diff --git a/src/ordinary/depth3_packet_tests.rs b/src/ordinary/depth3_packet_tests.rs
+--- /dev/null
++++ b/src/ordinary/depth3_packet_tests.rs
+@@ -0,0 +1,106 @@
++//! Controlled native-owner fixtures. Seeded TT bounds are deliberate inputs;
++//! these controls do not claim that fresh orthodox play reaches those records.
++use super::*;
++use crate::depth3_packet_census as census;
++const START:&str="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++struct Enabled;
++impl Enabled {fn new()->Self {census::enable().unwrap();census::epoch();Self}}
++impl Drop for Enabled {fn drop(&mut self){let _=census::disable();}}
++fn setup(limit:Option<u64>)->(Search<true>,Node,Influence,Position,MoveList){
++    let position=Position::from_fen(START).unwrap();let mut search=Search::<true>::new(&position);
++    search.config.tts_bytes=65536;search.ensure_table().unwrap();search.set_threads(3).unwrap();
++    search.bind_geometry_permission(&position);
++    let(root,map)=search.prepare_root_with_influence(position);
++    search.begin_owned_sequence(Limits{nodes:limit});
++    let mut list=MoveList::new();movegen::generate_legal(&position,&mut list);
++    tactical::order_by(&mut list,&mut search.ordering,|movement|policy::priority(&position,&search.evaluator.root,&map,&search.learning,0,None,movement));
++    assert!(list.len>=4&&list.as_slice().iter().all(|m|m.kind()==MoveKind::Ordinary));
++    (search,root,map,position,list)
++}
++fn request(upper:i32)->Request {Request{ply:0,depth:3,lower:-10000,upper,previous_extension:0,iteration:3,checked:Some(false)}}
++fn call(search:&mut Search<true>,root:&mut Node,position:&Position,map:&Influence,upper:i32)->Result<i32,Stopped>{
++    search.visit_ordinary(root,&mut SearchHistory::new(position),request(upper),Predecessor{position,influence:map,checked:false,movement:None})
++}
++fn seed(search:&mut Search<true>,position:&Position,movement:Move,score:i32,lower:i32,upper:i32){
++    // Test-only cold setup; the observer never builds these future positions.
++    let child=position.played_unchecked(movement);let table=search.remembered.as_mut().unwrap();
++    table.store(Store{query:Query{group:table.group_for(&child),identity:child.secondary,ply:1,target:64,lower,upper},
++        score,move_hint:None,quiet_mate_checked:true,mark_depth:true});
++}
++#[test]
++fn depth3_packet_actual_owner_parity_and_direct_units(){
++    let(mut off,mut a,map,p,_)=setup(None);
++    let expected=call(&mut off,&mut a,&p,&map,10000).unwrap();let work=off.work();
++    let(mut on,mut b,map,p,_)=setup(None);let _enabled=Enabled::new();
++    let actual=call(&mut on,&mut b,&p,&map,10000).unwrap();let report=census::snapshot();
++    assert_eq!((actual,on.work(),b.retained),(expected,work,a.retained));
++    assert_eq!((&on.learning.history,&on.learning.killers,on.learning.total),(&off.learning.history,&off.learning.killers,off.learning.total));
++    assert!(report.closed&&report.valid);assert!(report.counts.admitted>0&&report.counts.entered>0);
++    assert!(report.counts.first_map>0&&report.counts.full_after_coherent_map>0);
++    assert_eq!(report.counts.selected,3*report.counts.admitted);
++    assert_eq!(report.counts.first_map,report.map_lead.count);
++    assert_eq!(report.counts.parent_iio_entries,0);
++}
++#[test]
++fn depth3_packet_actual_tt_cutoff_leaves_selected_siblings_untouched(){
++    let(mut search,mut root,map,p,list)=setup(None);
++    for &m in list.as_slice(){seed(&mut search,&p,m,-5000,-10000,10000);}
++    let _enabled=Enabled::new();let score=call(&mut search,&mut root,&p,&map,2000).unwrap();
++    let r=census::snapshot();assert!(score>=2000);assert!(r.closed&&r.valid);
++    assert_eq!((r.counts.admitted,r.counts.cutoff_parents,r.counts.entered,r.counts.untouched_cutoff),(1,1,0,3));
++    assert_eq!(r.counts.first_child_groups,1);
++}
++#[test]
++fn depth3_packet_actual_selected_tt_returns_have_no_map_or_full(){
++    let(mut search,mut root,map,p,list)=setup(None);
++    for &m in list.as_slice(){seed(&mut search,&p,m,0,-10000,10000);}
++    let _enabled=Enabled::new();call(&mut search,&mut root,&p,&map,10000).unwrap();
++    let r=census::snapshot();assert!(r.closed&&r.valid);assert_eq!(r.counts.entered,3);
++    assert_eq!((r.counts.first_map,r.counts.first_full,r.counts.entered_no_map,r.counts.entered_no_full),(0,0,3,3));
++    assert_eq!(r.map_full_joint,[3,0,0,0]);
++}
++#[test]
++fn depth3_packet_actual_retry_full_is_separate_from_first_attempt(){
++    let(mut search,mut root,map,p,list)=setup(None);
++    for (index,&m) in list.as_slice().iter().enumerate(){if index!=1{seed(&mut search,&p,m,0,-10000,10000);}}
++    // This upper-only record returns in the scout window, but not its retry.
++    seed(&mut search,&p,list.moves[1],-100,-50,0);
++    let _enabled=Enabled::new();call(&mut search,&mut root,&p,&map,10000).unwrap();
++    let r=census::snapshot();assert!(r.closed&&r.valid);
++    assert!(r.counts.selected_retry_attempts>0&&r.counts.retry_full>0&&r.counts.retry_maps>0);
++    assert_eq!((r.counts.first_map,r.counts.first_full,r.counts.full_after_coherent_map),(0,0,0));
++}
++#[test]
++fn depth3_packet_actual_native_entry_rejects_held_ancestor(){
++    let(mut search,mut root,map,p,list)=setup(None);let _enabled=Enabled::new();
++    // Explicit structural ancestor fixture, not a claim about natural depth3 extensions.
++    {let _outer=census::Frame::enter();let packet=census::Packet::begin(&p,list.as_slice(),3,true,search.work());
++        call(&mut search,&mut root,&p,&map,10000).unwrap();packet.complete();}
++    let r=census::snapshot();assert!(r.closed&&r.valid&&r.counts.ancestor_excluded>0);assert_eq!(r.counts.admitted,1);
++    assert_eq!((r.counts.entered,r.counts.first_map,r.counts.first_full),(0,0,0));
++}
++#[test]
++fn depth3_packet_actual_iio_fixture_is_isolated_and_reported(){
++    let(mut search,root,map,p,list)=setup(None);let _enabled=Enabled::new();
++    // Depth3 itself never calls IIO. Deliberately run a native depth5 ordering
++    // phase inside the fixture reservation; the unexpected parent IIO is invalid.
++    {let _outer=census::Frame::enter();let packet=census::Packet::begin(&p,list.as_slice(),3,true,search.work());
++        search.candidates[0]=list;
++        search.ordering_phase::<true>(&root,&mut SearchHistory::new(&p),Request{depth:5,iteration:5,..request(10000)},
++            Predecessor{position:&p,influence:&map,checked:false,movement:None},&map,false,0).unwrap();packet.complete();}
++    let r=census::snapshot();assert!(r.closed&&!r.valid);assert_eq!(r.counts.parent_iio_entries,1);
++    assert!(r.counts.iio_full>0);assert_eq!((r.counts.first_map,r.counts.first_full),(0,0));
++}
++#[test]
++fn depth3_packet_actual_stop_and_unwind_release_reservation(){
++    let(mut search,mut root,map,p,list)=setup(Some(1));let _enabled=Enabled::new();
++    assert!(call(&mut search,&mut root,&p,&map,10000).is_err());
++    let r=census::snapshot();assert!(r.closed&&r.valid);assert_eq!(r.counts.partial_stops,1);
++    assert_eq!(r.counts.first_child_partial_groups,1);
++    let caught=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{let _frame=census::Frame::enter();let _packet=census::Packet::begin(&p,list.as_slice(),3,true,search.work());panic!("controlled reservation unwind");}));
++    assert!(caught.is_err());let r=census::snapshot();assert!(r.closed&&r.valid);assert_eq!(r.counts.unwound,1);
++    {let _frame=census::Frame::enter();let packet=census::Packet::begin(&p,list.as_slice(),3,true,search.work());packet.complete();}
++    assert!(census::snapshot().closed);
++}
++#[test]
++fn depth3_packet_native_search_stays_send_sync(){fn check<T:Send+Sync>(){}check::<Search<false>>();}
+diff --git a/src/quiescence.rs b/src/quiescence.rs
+--- a/src/quiescence.rs
++++ b/src/quiescence.rs
+@@ -218,6 +218,8 @@
+ 
+     /// Native root workers retain their already validated call permission.
+     pub(crate) fn begin_owned_sequence(&mut self, limits: Limits) {
++        #[cfg(feature = "depth3-packet-census")]
++        crate::depth3_packet_census::epoch();
+         self.timing = None;
+         self.stats = Stats::default();
+         self.evaluator.stats = EvalStats::default();
+@@ -270,6 +272,8 @@
+         entry: Entry, checked: Option<bool>, replies_available: bool,
+         parent: O::Parent, observer: &mut O,
+     ) -> Result<i32, Stopped> {
++        #[cfg(feature = "depth3-packet-census")]
++        let _packet_frame = crate::depth3_packet_census::Frame::enter();
+         let entry_work = if O::ENABLED { self.work() } else { Work::default() };
+         let mut frame = O::Frame::default();
+         // The one shared body retains all early returns. The wrapper observes
+@@ -301,6 +305,8 @@
+ 
+             let mut influence = None;
+             let coherent_geometry = self.geometry_permission();
++            #[cfg(feature = "depth3-packet-census")]
++            let _packet_evaluation = crate::depth3_packet_census::Evaluation::enter(self.work());
+             // This activation alone owns any early tactical row. A prior node,
+             // reused reply list or discarded preparation grants no later lease.
+             let mut q_inventory_prepared = false;
+diff --git a/src/session.rs b/src/session.rs
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -192,6 +192,12 @@
+ 
+     pub fn configured_threads(&self) -> Result<usize, String> {
+         Ok(self.search.as_ref().ok_or("search is currently active")?.configured_threads())
++    }
++
++    #[cfg(feature = "depth3-packet-census")]
++    pub fn finish_depth3_packet_census(&self) -> Result<String, String> {
++        let search = self.search.as_ref().ok_or("search is active")?;
++        crate::depth3_packet_census::finish(search.work())
+     }
+ 
+     pub fn finish_colors_report(&mut self) -> Result<String, String> {

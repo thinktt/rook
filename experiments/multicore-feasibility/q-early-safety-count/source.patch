@@ -1,0 +1,281 @@
+diff --git a/src/bin/rook2.rs b/src/bin/rook2.rs
+--- a/src/bin/rook2.rs
++++ b/src/bin/rook2.rs
+@@ -68,6 +68,22 @@
+ }
+ 
+ fn run() -> Result<(), Failure> {
++    let safety_count=match std::env::var("ROOK2_Q_EARLY_SAFETY_COUNT") {
++        Ok(value) if value=="off"=>false,Ok(value) if value=="on"=>true,
++        Err(std::env::VarError::NotPresent)=>false,
++        _=>return Err(Failure::Message("rook2: invalid ROOK2_Q_EARLY_SAFETY_COUNT\n".into())),
++    };
++    let safety_report=if let Some(value)=std::env::var_os("ROOK2_Q_EARLY_SAFETY_REPORT") {
++        let supplied=std::path::PathBuf::from(value);
++        if !supplied.is_absolute(){return Err(Failure::Message("rook2: Q safety report must be absolute\n".into()));}
++        let parent=supplied.parent().ok_or_else(||Failure::Message("rook2: invalid Q safety report path\n".into()))?.canonicalize()?;
++        let file=supplied.file_name().ok_or_else(||Failure::Message("rook2: invalid Q safety report filename\n".into()))?;
++        let path=parent.join(file);
++        if !parent.starts_with("/home/legolas/rook2-experiments")||path.symlink_metadata().is_ok(){return Err(Failure::Message("rook2: Q safety report must be fresh under external experiments\n".into()));}
++        Some(path)
++    }else{None};
++    if safety_count&&safety_report.is_none(){return Err(Failure::Message("rook2: enabled Q safety count requires explicit report path\n".into()));}
++    rook2::q_early_safety_count::init(safety_count);
+     let mut diagnostic_seed = false;
+     let mut fine_work = false;
+     let mut requested_threads = 1;
+@@ -172,6 +188,10 @@
+         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+         writeln!(file, "{report}")?;
+     }
++    if let Some(path)=safety_report {
++        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
++        writeln!(file,"{}",rook2::q_early_safety_count::snapshot().to_json())?;
++    }
+     Ok(())
+ }
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -32,6 +32,7 @@
+ pub mod post_lifecycle;
+ pub mod positional_terms;
+ pub mod quiescence;
++pub mod q_early_safety_count;
+ pub mod quiescence_policy;
+ mod relation_table;
+ pub mod remembered;
+diff --git a/src/q_early_safety_count.rs b/src/q_early_safety_count.rs
+new file mode 100644
+--- /dev/null
++++ b/src/q_early_safety_count.rs
+@@ -0,0 +1,69 @@
++//! Counts-only private actual-Search Q discriminator. Never changes admission.
++use std::cell::{Cell,RefCell};
++use std::fmt::Write;
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub(crate) enum Cohort {Repeated=0,Reply0=1,Reply1=2,Reply2=3}
++#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
++pub struct Counts {pub cells:[[u64;2];4],pub total:u64}
++impl Counts {
++    pub fn eligible(&self)->u64 {self.total}
++}
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub struct Outcome {pub n:u64,pub r:u64,pub completed_mask:u64,pub stop_depth:u8,pub selected_depth:Option<u8>,
++    pub selected_search_id:Option<u64>,pub selected_move:Option<u16>,pub publications:usize}
++#[derive(Clone,Debug)]
++pub struct Report {pub enabled:bool,pub initialized:bool,pub closed:bool,pub owner_tid:i32,pub errors:u64,pub counts:Counts,pub outcome:Option<Outcome>}
++impl Report {
++    const EMPTY:Self=Self{enabled:false,initialized:false,closed:false,owner_tid:0,errors:0,counts:Counts{cells:[[0;2];4],total:0},outcome:None};
++    pub fn valid(&self)->bool {self.initialized&&self.closed&&self.errors==0&&self.outcome.is_some()}
++    pub fn to_json(&self)->String {
++        let c=&self.counts.cells;
++        let mut out=format!("{{\"schema\":\"rook2-q-early-safety-count-v1\",\"enabled\":{},\"initialized\":{},\"closed\":{},\"valid\":{},\"owner_tid\":{},\"errors\":{},\"scope\":\"coherent actual-Search non-diagnostic unobserved unchecked-Q only\",\"cells\":{:?},\"eligible\":{},\"extra_observational_safety_queries\":{},\"outcome\":",self.enabled,self.initialized,self.closed,self.valid(),self.owner_tid,self.errors,c,self.counts.eligible(),c[3][0].saturating_add(c[3][1]));
++        if let Some(o)=self.outcome {write!(out,"{{\"N\":{},\"R\":{},\"completedIterationsMask\":{},\"stopDepth\":{},\"selectedDepth\":{},\"selectedSearchId\":{},\"selectedMove\":{},\"publications\":{}}}",o.n,o.r,o.completed_mask,o.stop_depth,number(o.selected_depth),number(o.selected_search_id),number(o.selected_move),o.publications).unwrap();}else{out.push_str("null");}
++        out.push('}');out
++    }
++}
++fn number<T:std::fmt::Display>(x:Option<T>)->String {x.map_or_else(||"null".into(),|v|v.to_string())}
++struct State {report:Report,started:bool}
++thread_local! {static ENABLED:Cell<bool>=const{Cell::new(false)};static STATE:RefCell<State>=const{RefCell::new(State{report:Report::EMPTY,started:false})};}
++extern "C" {fn gettid()->i32;}
++pub fn init(enabled:bool) {
++    ENABLED.with(|s|s.set(false));STATE.with(|s|{let mut s=s.borrow_mut();*s=State{report:Report::EMPTY,started:false};s.report.initialized=true;s.report.enabled=enabled;s.report.owner_tid=unsafe{gettid()};});
++}
++pub fn begin_search() {
++    let enabled=STATE.with(|s|{let mut s=s.borrow_mut();let bad=!s.report.initialized||(s.started&&!s.report.closed);
++        s.report.counts=Counts::default();s.report.outcome=None;s.report.closed=false;s.report.errors=if bad {2}else{0};s.started=true;s.report.enabled});
++    ENABLED.with(|s|s.set(enabled));
++}
++pub(crate) fn enabled()->bool {ENABLED.with(Cell::get)}
++pub(crate) fn record(cohort:Cohort,unsafe_king:bool) {
++    if !enabled(){return;}
++    STATE.with(|s|{let mut s=s.borrow_mut();
++        if let Some(next)=s.report.counts.total.checked_add(1){s.report.counts.total=next;}else{s.report.errors|=1;}
++        let value=&mut s.report.counts.cells[cohort as usize][usize::from(unsafe_king)];
++        if let Some(next)=value.checked_add(1) {*value=next;}else{s.report.errors|=1;}
++    });
++}
++pub fn finish_search(outcome:&crate::timed::Outcome) {
++    ENABLED.with(|s|s.set(false));let mut mask=0u64;let mut bad=false;
++    for row in outcome.iterations.iter().filter(|row|row.complete) {if let Some(bit)=1u64.checked_shl(row.depth as u32) {if mask&bit!=0{bad=true;}mask|=bit;}else{bad=true;}}
++    let selected=outcome.result.as_ref();let meta=Outcome{n:outcome.stop.work.charged_search_units,r:outcome.stop.work.charged_relation_queries,completed_mask:mask,stop_depth:outcome.stop.depth,
++        selected_depth:selected.map(|x|x.depth),selected_search_id:selected.map(|x|x.search_id),selected_move:selected.and_then(|x|x.pv.first().map(|m|m.0)),publications:outcome.publications.len()};
++    STATE.with(|s|{let mut s=s.borrow_mut();if !s.started||s.report.closed {s.report.errors|=2;}if bad{s.report.errors|=4;}s.report.outcome=Some(meta);s.report.closed=true;});
++}
++pub fn snapshot()->Report {STATE.with(|s|s.borrow().report.clone())}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn q_early_safety_count_all_cohorts_and_disabled_route() {
++        init(false);begin_search();record(Cohort::Reply2,true);assert_eq!(snapshot().counts,Counts::default());
++        init(true);begin_search();for cohort in [Cohort::Repeated,Cohort::Reply0,Cohort::Reply1,Cohort::Reply2] {record(cohort,false);record(cohort,true);}
++        let r=snapshot();assert_eq!(r.errors,0);assert_eq!(r.counts.cells,[[1;2];4]);assert_eq!(r.counts.eligible(),8);init(false);
++    }
++    #[test]
++    fn q_early_safety_count_overflow_and_lifecycle_fail_closed() {
++        init(true);begin_search();STATE.with(|s|s.borrow_mut().report.counts.cells[3][1]=u64::MAX);record(Cohort::Reply2,true);assert_eq!(snapshot().errors,1);
++        begin_search();assert_ne!(snapshot().errors&2,0);init(false);
++    }
++}
+diff --git a/src/quiescence.rs b/src/quiescence.rs
+--- a/src/quiescence.rs
++++ b/src/quiescence.rs
+@@ -301,6 +301,10 @@
+ 
+             let mut influence = None;
+             let coherent_geometry = self.geometry_permission();
++            // Pure counts only in the private actual-Search route. Public,
++            // diagnostic, observed and transaction paths retain their queries.
++            let count_early_safety = coherent_geometry && !DIAGNOSTICS && !O::ENABLED
++                && !cfg!(feature = "branch-transactions") && crate::q_early_safety_count::enabled();
+             // This activation alone owns any early tactical row. A prior node,
+             // reused reply list or discarded preparation grants no later lease.
+             let mut q_inventory_prepared = false;
+@@ -395,6 +399,7 @@
+                 let mut prepared_child = None;
+                 let mut child_checked = None;
+                 let mut complete_replies = false;
++                let mut safety_count_cohort = None;
+                 if !checked {
+                     let recapture = policy::is_recapture(&movement, previous);
+                     if ply as i32 > entry.target + entry.iteration_depth && !recapture {
+@@ -469,6 +474,9 @@
+                             let child = node.child(&self.evaluator.root, movement);
+                             history.push(&child.position, Some(movement));
+                             let repeats = history.repetition_count(true) > 0;
++                            if count_early_safety && repeats {
++                                safety_count_cohort = Some(crate::q_early_safety_count::Cohort::Repeated);
++                            }
+                             if !repeats {
+                                 if DIAGNOSTICS {
+                                     self.stats.reply_probes += 1;
+@@ -479,7 +487,19 @@
+                                 );
+                                 if replies > 1 {
+                                     history.pop();
++                                    // This path originally does not run final safety.
++                                    // Observe only; retain this same unconditional continue.
++                                    if count_early_safety {
++                                        let moving = position.board[movement.from().0 as usize];
++                                        let king_after = if moving.kind() == PieceKind::King { movement.to() } else { king };
++                                        let unsafe_king = projected.attacked(king_after, position.side.opponent());
++                                        crate::q_early_safety_count::record(crate::q_early_safety_count::Cohort::Reply2, unsafe_king);
++                                    }
+                                     continue;
++                                }
++                                if count_early_safety {
++                                    safety_count_cohort = Some(if replies == 0 {crate::q_early_safety_count::Cohort::Reply0}
++                                        else {crate::q_early_safety_count::Cohort::Reply1});
+                                 }
+                                 complete_replies = true;
+                             }
+@@ -493,7 +513,11 @@
+                     } else {
+                         king
+                     };
+-                    if projected.attacked(king_after, position.side.opponent()) {
++                    let unsafe_king = projected.attacked(king_after, position.side.opponent());
++                    if let Some(cohort) = safety_count_cohort {
++                        crate::q_early_safety_count::record(cohort, unsafe_king);
++                    }
++                    if unsafe_king {
+                         if DIAGNOSTICS {
+                             self.stats.unsafe_rejections += 1;
+                         }
+@@ -960,3 +984,7 @@
+     }
+ 
+ }
++
++#[cfg(test)]
++#[path = "quiescence/q_early_safety_count_tests.rs"]
++mod q_early_safety_count_tests;
+diff --git a/src/quiescence/q_early_safety_count_tests.rs b/src/quiescence/q_early_safety_count_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/src/quiescence/q_early_safety_count_tests.rs
+@@ -0,0 +1,50 @@
++use super::*;
++use crate::{engine::Search,q_early_safety_count as counter};
++struct Observed;
++impl Observer for Observed {
++    const ENABLED:bool=true;type Parent=();type Frame=();
++    fn parent(_: &Retained) {}
++    fn enter(&mut self,_:&Position,_:Entry,_:Option<Move>,_:(),_:Retained,_:bool,_:Work) {}
++    fn stage(&mut self,_:EvaluationStage) {} fn ordered(&mut self) {}
++    fn leave(&mut self,_:(),_:Retained,_:i32,_:&[Move],_:Work) {}
++}
++const FEN:&str="8/k3r3/8/8/8/8/4R3/4K3 b - - 0 1";
++fn run<const D:bool>(enabled:bool,private:bool,observed:bool)->(Outcome,Search<D>,counter::Report) {
++    let position=Position::from_fen(FEN).unwrap();let mut search=Search::<D>::new(&position);
++    search.bind_geometry_permission(&position);
++    let (root,_)=search.prepare_root_with_influence(position);
++    let mut legal=MoveList::new();movegen::generate_legal(&position,&mut legal);
++    let movement=*legal.as_slice().iter().find(|m|m.to_string()=="e7e8").unwrap();
++    let mut child=root.child(&search.evaluator.root,movement);
++    let mut history=SearchHistory::new(&position);history.push(&child.position,Some(movement));
++    let entry=Entry{ply:1,target:1,iteration_depth:1,lower:-10000,upper:10000,analysis:0,capture_exception:false};
++    search.begin_owned_sequence(Limits{nodes:Some(1024)});counter::init(enabled);counter::begin_search();
++    let outcome=if private {
++        let score=if observed {search.visit_q_impl(&mut child,&mut history,entry,Some(false),false,(),&mut Observed).unwrap()}
++            else {search.visit_q(&mut child,&mut history,entry,Some(false),false).unwrap()};
++        search.outcome(1,score)
++    }else{search.continue_subtree(&mut child,&mut history,entry).unwrap()};
++    assert_eq!(history.search_ply(),1);history.pop();assert_eq!(history.search_ply(),0);
++    let report=counter::snapshot();assert_eq!(report.errors,0);counter::init(false);(outcome,search,report)
++}
++#[test]
++fn q_early_safety_count_actual_unsafe_reply2_preserves_all_effects() {
++    let (a,off,disabled)=run::<false>(false,true,false);let (b,on,enabled)=run::<false>(true,true,false);
++    assert_eq!((a.score,&a.pv,a.work,a.stats,a.evaluations),(b.score,&b.pv,b.work,b.stats,b.evaluations));
++    assert_eq!(disabled.counts,counter::Counts::default());
++    // After e7e8, the pseudo-legal quiet check Re2-a2 exposes Ke1 to Re8.
++    // Black Ka7 has multiple b-file escapes. It is rejected by reply2 before
++    // the ORIGINAL final safety query. This is a test witness, never a rule.
++    if cfg!(feature="branch-transactions") {assert_eq!(enabled.counts,counter::Counts::default());}
++    else {assert!(enabled.counts.cells[3][1]>0);}
++    assert_eq!(enabled.counts.total,enabled.counts.cells.iter().flatten().copied().sum::<u64>());
++    assert_eq!(off.learning.history,on.learning.history);assert_eq!(off.learning.killers,on.learning.killers);
++    assert_eq!(off.learning.total,on.learning.total);assert_eq!(off.pv, on.pv);assert_eq!(off.pv_len,on.pv_len);
++    for (a,b) in off.candidates.iter().zip(on.candidates.iter()){assert_eq!(a.len,b.len);assert_eq!(a.moves,b.moves);}
++}
++#[test]
++fn q_early_safety_count_diagnostic_and_public_routes_stay_excluded() {
++    let (a,_,r)=run::<true>(true,true,false);assert!(a.stats.reply_probes>0);assert_eq!(r.counts,counter::Counts::default());
++    let (_,_,r)=run::<false>(true,false,false);assert_eq!(r.counts,counter::Counts::default());
++    let (_,_,r)=run::<false>(true,true,true);assert_eq!(r.counts,counter::Counts::default());
++}
+diff --git a/src/timed.rs b/src/timed.rs
+--- a/src/timed.rs
++++ b/src/timed.rs
+@@ -510,6 +510,7 @@
+             return Err(Error::InvalidDepth);
+         }
+         assert_eq!(history.search_ply(), 0);
++        crate::q_early_safety_count::begin_search();
+         self.ensure_table().map_err(Error::Table)?;
+         self.bind_geometry_permission(&position);
+         let (root, influence) = self.prepare_root_with_influence(position);
+@@ -552,7 +553,7 @@
+         let (captured,publications)=captures.into_parts();
+         let stats=search.stats;
+         let evaluations=search.evaluator.stats;
+-        Ok(Outcome {
++        let outcome=Outcome {
+             seed: controls.seed,
+             initial_candidates,
+             iterations,
+@@ -563,7 +564,9 @@
+             ledger: clock.ledger,
+             stats,
+             evaluations,
+-        })
++        };
++        crate::q_early_safety_count::finish_search(&outcome);
++        Ok(outcome)
+     }
+ }
+ 

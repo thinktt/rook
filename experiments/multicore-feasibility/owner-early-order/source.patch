@@ -1,0 +1,559 @@
+--- a/src/bin/rook2.rs
++++ b/src/bin/rook2.rs
+@@ -77,0 +78 @@
++    let mut owner_local_order = false;
+@@ -94,0 +96 @@
++            "--owner-local-order" => owner_local_order = true,
+@@ -109,0 +112,2 @@
++        .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
++    session.set_owner_local_order(owner_local_order)
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -19,0 +20,18 @@
++}
++
++#[cfg(test)]
++std::thread_local! {
++    static ORDER_SECOND_READY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// Test-only hint override. The real current-token readiness query still runs;
++/// this never retires a reader or changes the actual completion/cleanup path.
++#[cfg(test)]
++pub(crate) fn with_forced_order_second_ready<R>(ready: bool, f: impl FnOnce() -> R) -> R {
++    struct Restore(Option<bool>);
++    impl Drop for Restore {
++        fn drop(&mut self) { ORDER_SECOND_READY.with(|slot| slot.set(self.0)); }
++    }
++    let previous = ORDER_SECOND_READY.with(|slot| slot.replace(Some(ready)));
++    let _restore = Restore(previous);
++    f()
+@@ -312 +330,2 @@
+-    fn prefix<const FRESH: bool, const HOOK: bool, H: FnOnce(&Position)>(
++    fn prefix<const FRESH: bool, const HOOK: bool,
++        H: FnOnce(&Position, &RootContext, &mut dyn FnMut() -> bool)>(
+@@ -361,0 +381 @@
++    owner_local_order: bool,
+@@ -388,0 +409 @@
++            owner_local_order: self.owner_local_order,
+@@ -425,0 +447 @@
++            owner_local_order: false,
+@@ -512,0 +535,6 @@
++    /// Cold research option; dormant unless the ordinary inventory hook runs.
++    pub fn set_owner_local_order(&mut self, enabled: bool) -> Result<(), String> {
++        self.owner_local_order = enabled;
++        Ok(())
++    }
++
+@@ -757,0 +786,21 @@
++        let (evaluation, prepared, _) = self.full_ordinary_inventory_order(
++            node, influence, checked, coherent, list, false, |_, _, _, _| {},
++        );
++        (evaluation, prepared)
++    }
++
++    /// The ordinary caller certifies no intervening recursive null trial and
++    /// supplies its exact native order using the saved hint/current learning.
++    /// Neither inventory nor sorting flags persist beyond this activation.
++    pub(crate) fn full_ordinary_inventory_order<
++        O: FnOnce(&Position, &RootContext, &Influence, &mut crate::movegen::MoveList),
++    >(
++        &mut self,
++        node: &mut Node,
++        influence: &Influence,
++        checked: bool,
++        coherent: bool,
++        list: &mut crate::movegen::MoveList,
++        may_order: bool,
++        order: O,
++    ) -> (Evaluation, bool, bool) {
+@@ -759,2 +808,6 @@
+-        let evaluation = self.full_impl_hook::<false, true, _, _, _>(
+-            node, influence, checked, |_| {}, |_| {}, coherent, |position| {
++        let mut sorted = false;
++        let order_enabled = self.owner_local_order && may_order;
++        let prepare_enabled = self.owner_local_inventory;
++        let evaluation = self.full_impl_prepare_pending::<false, true, _, _, _>(
++            node, influence, checked, |_| {}, |_| {}, prepare_enabled, coherent,
++            |position, root, pending| {
+@@ -762,0 +816,9 @@
++                #[cfg(not(feature = "branch-transactions"))]
++                if order_enabled && list.len >= 32 && pending()
++                    && root.values.iter().flatten().all(|&value| (0..=9000).contains(&value))
++                {
++                    order(position, root, influence, list);
++                    sorted = true;
++                }
++                #[cfg(feature = "branch-transactions")]
++                let _ = (order_enabled, root, pending, order);
+@@ -765 +827 @@
+-        (evaluation, prepared)
++        (evaluation, prepared, sorted)
+@@ -779 +841,2 @@
+-            node, influence, in_check, observer, details, self.owner_local_inventory, coherent, inventory,
++            node, influence, in_check, observer, details, self.owner_local_inventory, coherent,
++            inventory,
+@@ -783 +846,15 @@
+-    fn full_impl_prepare<const FRESH: bool, const HOOK: bool, F: FnOnce(Components), D: FnOnce(FullDetails), H: FnOnce(&Position)>(
++    // Preserve the original one-argument hook for Q/public and existing focused
++    // controls. Only the new private ordinary route consumes pending().
++    fn full_impl_prepare<const FRESH: bool, const HOOK: bool, F: FnOnce(Components), D: FnOnce(FullDetails),
++        H: FnOnce(&Position)>(
++        &mut self, node: &mut Node, influence: &Influence, in_check: bool,
++        observer: F, details: D, prepare_enabled: bool, coherent: bool, inventory: H,
++    ) -> Evaluation {
++        self.full_impl_prepare_pending::<FRESH, HOOK, _, _, _>(
++            node, influence, in_check, observer, details, prepare_enabled, coherent,
++            |position, _, _| inventory(position),
++        )
++    }
++
++    fn full_impl_prepare_pending<const FRESH: bool, const HOOK: bool, F: FnOnce(Components), D: FnOnce(FullDetails),
++        H: FnOnce(&Position, &RootContext, &mut dyn FnMut() -> bool)>(
+@@ -808 +885,2 @@
+-    fn full_prefix<const FRESH: bool, const HOOK: bool, H: FnOnce(&Position)>(
++    fn full_prefix<const FRESH: bool, const HOOK: bool,
++        H: FnOnce(&Position, &RootContext, &mut dyn FnMut() -> bool)>(
+@@ -891 +969,9 @@
+-                inventory(position);
++                let token = colors_token.unwrap();
++                let mut pending = || {
++                    let ready = worker.is_complete_now(token)
++                        .unwrap_or_else(|error| panic!("colors order readiness failed: {error}"));
++                    #[cfg(test)]
++                    let ready = ORDER_SECOND_READY.with(|slot| slot.get().unwrap_or(ready));
++                    !ready
++                };
++                inventory(position, &self.root, &mut pending);
+@@ -1213 +1299,2 @@
+-                        node, influence, false, |_| {}, |_| {}, prepare_enabled, coherent_geometry, inventory,
++                        node, influence, false, |_| {}, |_| {}, prepare_enabled, coherent_geometry,
++                        inventory,
+@@ -1239 +1326,2 @@
+-                    node, influence, false, |_| {}, |_| {}, prepare_enabled, coherent_geometry, inventory,
++                    node, influence, false, |_| {}, |_| {}, prepare_enabled, coherent_geometry,
++                    inventory,
+@@ -1593,0 +1682,4 @@
++#[path = "evaluator/owner_order_tests.rs"]
++mod owner_order_tests;
++
++#[cfg(test)]
+--- /dev/null
++++ b/src/evaluator/owner_order_tests.rs
+@@ -0,0 +1,157 @@
++//! Scheduling overrides witness the route, not its frequency or saved wall time.
++use super::*;
++use crate::colors_worker::{readiness_probe_count, with_forced_readiness};
++use crate::movegen::{self, MoveList};
++use crate::{ordinary_policy, tactical};
++use std::cell::Cell;
++
++const WIDE: &str = "7k/8/8/8/8/8/2Q1Q1Q1/K1Q1Q1Q1 w - - 0 1";
++const SMALL: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++
++fn position(fen: &str) -> Position { Position::from_fen(fen).unwrap() }
++fn configured(position: &Position, budget: usize, inventory: bool, order: bool) -> Evaluator<true> {
++    let mut evaluator = Evaluator::new(position);
++    evaluator.set_owner_local_inventory(inventory).unwrap();
++    evaluator.set_owner_local_order(order).unwrap();
++    evaluator.set_threads_with_affinity(budget, || Ok(3)).unwrap();
++    evaluator
++}
++fn native_order(position: &Position, root: &RootContext, map: &Influence, list: &mut MoveList) {
++    let learning = ordinary_policy::Learning::default();
++    let hint = list.as_slice().last().copied();
++    tactical::order_by(list, &mut tactical::OrderingScratch::new(), |movement| {
++        ordinary_policy::priority(position, root, map, &learning, 1, hint, movement)
++    });
++}
++
++#[test]
++fn owner_order_pending_matches_native_permutation_and_full() {
++    let position = position(WIDE);
++    let map = Influence::build(&position);
++    let mut serial = configured(&position, 1, false, false);
++    let mut worker = configured(&position, 3, true, true);
++    let mut expected_list = MoveList::new();movegen::generate_legal(&position, &mut expected_list);
++    assert!(expected_list.len >= 32);
++    let generated = expected_list.clone();
++    native_order(&position, &serial.root, &map, &mut expected_list);
++    let mut a = Node::root(position, &serial.root);let mut b = a;
++    let expected = serial.full(&mut a, &map, false);
++    let mut list = MoveList::new();let calls = Cell::new(0);
++    let probes = readiness_probe_count();
++    let (actual, prepared, sorted) = with_forced_readiness(false, || {
++        with_forced_order_second_ready(false, || worker.full_ordinary_inventory_order(
++            &mut b, &map, false, true, &mut list, true, |seen, root, supplied, row| {
++                assert_eq!((*seen,*supplied),(position,map));
++                assert_eq!(row.as_slice(),generated.as_slice());
++                calls.set(calls.get()+1);native_order(seen,root,supplied,row);
++            },
++        ))
++    });
++    assert!(prepared);
++    #[cfg(not(feature = "branch-transactions"))]
++    {
++        assert!(sorted);assert_eq!(calls.get(),1);
++        assert_eq!(readiness_probe_count(),probes+2);
++        assert_eq!(list.as_slice(),expected_list.as_slice());
++    }
++    #[cfg(feature = "branch-transactions")]
++    {
++        assert!(!sorted);assert_eq!(calls.get(),0);
++        assert_eq!(readiness_probe_count(),probes+1);
++        assert_eq!(list.as_slice(),generated.as_slice());
++    }
++    assert_eq!((actual,b,worker.stats),(expected,a,serial.stats));
++    assert!(worker.colors_worker.as_ref().unwrap().is_parked());
++    // A later call has fresh local flags; the first sorted row is no cache.
++    let (_, again_prepared, again_sorted) = with_forced_readiness(true, || {
++        worker.full_ordinary_inventory_order(&mut b,&map,false,true,&mut list,true,
++            |_,_,_,_|panic!("ready call must not order"))
++    });
++    assert!(!again_prepared && !again_sorted);
++}
++
++#[test]
++fn owner_order_admission_and_bound_root_fallback_preserve_generation() {
++    // (position, budget, inventory, order, coherent, no-null, root override,
++    // initial ready, second ready, expected prepared, expected extra probe).
++    for (fen,budget,inventory,order,coherent,no_null,bound,ready,second_ready,prepared,extra) in [
++        (WIDE,3,true,false,true,true,None,false,false,true,0),
++        (WIDE,3,true,true,true,false,None,false,false,true,0),
++        (SMALL,3,true,true,true,true,None,false,false,true,0),
++        (WIDE,3,true,true,true,true,None,false,true,true,1),
++        (WIDE,3,true,true,true,true,Some(-1),false,false,true,1),
++        (WIDE,3,true,true,true,true,Some(9001),false,false,true,1),
++        (WIDE,3,true,true,true,true,None,true,false,false,0),
++        (WIDE,3,false,true,true,true,None,false,false,false,0),
++        (WIDE,3,true,true,false,true,None,false,false,false,0),
++        (WIDE,1,true,true,true,true,None,false,false,false,0),
++        (WIDE,2,true,true,true,true,None,false,false,false,0),
++    ] {
++        let position = position(fen);let map = Influence::build(&position);
++        let mut worker = configured(&position,budget,inventory,order);
++        let mut serial = configured(&position,1,false,false);
++        if let Some(value) = bound {worker.root.values[0][0]=value;serial.root.values[0][0]=value;}
++        let mut a = Node::root(position,&serial.root);let mut b = a;
++        let expected = serial.full(&mut a,&map,false);
++        let mut list = MoveList::new();list.push(Move::NONE);
++        let mut generated = MoveList::new();movegen::generate_legal(&position,&mut generated);
++        let probes = readiness_probe_count();
++        let (actual,actual_prepared,sorted) = with_forced_readiness(ready, || {
++            with_forced_order_second_ready(second_ready, || worker.full_ordinary_inventory_order(
++                &mut b,&map,false,coherent,&mut list,no_null,
++                |_,_,_,_|panic!("excluded case must not order"),
++            ))
++        });
++        assert_eq!(actual_prepared,prepared);assert!(!sorted);
++        let initial = usize::from(budget==3 && inventory && coherent);
++        let extra = if cfg!(feature="branch-transactions") {0}else{extra};
++        assert_eq!(readiness_probe_count(),probes+initial+extra);
++        if prepared {assert_eq!(list.as_slice(),generated.as_slice());}
++        else {assert_eq!(list.as_slice(),&[Move::NONE]);}
++        assert_eq!((actual,b,worker.stats),(expected,a,serial.stats));
++    }
++}
++
++#[test]
++fn owner_order_default_public_q_and_unwind_keep_original_lifecycle() {
++    let position = position(WIDE);let map = Influence::build(&position);
++    let mut worker = configured(&position,3,true,false);
++    assert!(!worker.owner_local_order);
++    worker.set_owner_local_order(true).unwrap();worker.set_q_owner_local_inventory(true).unwrap();
++    let mut node = Node::root(position,&worker.root);
++    let probes = readiness_probe_count();
++    with_forced_readiness(false, || {
++        worker.full(&mut node,&map,false);
++        worker.full_observed(&mut node,&map,false,|_|{});
++        worker.fresh_observed(&mut node,&map,false,|_|{});
++    });
++    assert_eq!(readiness_probe_count(),probes);
++    let mut q = MoveList::new();
++    let mut expected_q = MoveList::new();tactical::generate_for_search(&position,&mut expected_q,true);
++    let mut scratch = Some(map);let before = readiness_probe_count();
++    let (_,prepared) = with_forced_readiness(false, || worker.select_noncheck_q_inventory(
++        &mut node,-10000,10000,true,&mut scratch,true,true,&mut q,
++    ));
++    assert!(prepared);assert_eq!(q.as_slice(),expected_q.as_slice());
++    assert_eq!(readiness_probe_count(),before+1);
++    #[cfg(not(feature="branch-transactions"))]
++    {
++        let mut list = MoveList::new();
++        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            with_forced_readiness(false, || with_forced_order_second_ready(false, || {
++                worker.full_ordinary_inventory_order(&mut node,&map,false,true,&mut list,true,
++                    |_,_,_,_|panic!("controlled early order unwind"))
++            }))
++        }));
++        assert!(result.is_err());
++        assert!(worker.colors_worker.as_ref().unwrap().is_parked());
++        assert_eq!(worker.full_activation_depth(),0);
++        let (_,prepared,sorted) = with_forced_readiness(false, || {
++            with_forced_order_second_ready(false, || worker.full_ordinary_inventory_order(
++                &mut node,&map,false,true,&mut list,true,native_order,
++            ))
++        });
++        assert!(prepared && sorted);
++        assert!(worker.colors_worker.as_ref().unwrap().is_parked());
++    }
++}
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -809,2 +809,12 @@
+-        let (evaluation, inventory_prepared) = self.evaluator.full_ordinary_inventory(
+-            node, map, checked, coherent_geometry, &mut self.candidates[p],
++        // This proves the intervening recursive null branch cannot execute.
++        // Entry learning changes and the saved remembered hint already exist;
++        // FULL/bounds alone do not change the priority inputs before demand.
++        let may_order = checked || request.depth > adjustment;
++        let (evaluation, inventory_prepared, inventory_sorted) = self.evaluator.full_ordinary_inventory_order(
++            node, map, checked, coherent_geometry, &mut self.candidates[p], may_order,
++            |position, root, influence, list| {
++                tactical::order_by(list, &mut self.ordering, |movement| {
++                    policy::priority(position, root, influence, &self.learning,
++                        p, remembered.move_hint, movement)
++                });
++            },
+@@ -813,0 +824,4 @@
++        #[cfg(test)]
++        owner_order_tests::record(p, owner_order_tests::Stage::Full, may_order,
++            inventory_prepared, inventory_sorted, &self.candidates[p], &self.learning,
++            self.evaluator.stats.full);
+@@ -880,0 +895,4 @@
++        #[cfg(test)]
++        owner_order_tests::record(p, owner_order_tests::Stage::Demand, may_order,
++            inventory_prepared, inventory_sorted, &self.candidates[p], &self.learning,
++            self.evaluator.stats.full);
+@@ -885,11 +903,16 @@
+-        tactical::order_by(&mut self.candidates[p], &mut self.ordering, |movement| {
+-            policy::priority(
+-                &position,
+-                &self.evaluator.root,
+-                map,
+-                &self.learning,
+-                p,
+-                remembered.move_hint,
+-                movement,
+-            )
+-        });
++        // The flag is local to this visit, never inferred from row contents.
++        // Journal builds cannot produce it, so their unsorted input and native
++        // ordering event remain at this original demand point.
++        if !inventory_sorted {
++            tactical::order_by(&mut self.candidates[p], &mut self.ordering, |movement| {
++                policy::priority(
++                    &position,
++                    &self.evaluator.root,
++                    map,
++                    &self.learning,
++                    p,
++                    remembered.move_hint,
++                    movement,
++                )
++            });
++        }
+@@ -906,0 +930,4 @@
++        #[cfg(test)]
++        owner_order_tests::record(p, owner_order_tests::Stage::Ordered, may_order,
++            inventory_prepared, inventory_sorted, &self.candidates[p], &self.learning,
++            self.evaluator.stats.full);
+@@ -1235,0 +1263,4 @@
++
++#[cfg(test)]
++#[path = "ordinary/owner_order_tests.rs"]
++mod owner_order_tests;
+--- /dev/null
++++ b/src/ordinary/owner_order_tests.rs
+@@ -0,0 +1,184 @@
++//! Controlled actual-owner path witnesses, not timing-life coverage claims.
++//! Forced readiness changes scheduling hints only; native complete still retires
++//! both readers. Invalid-window discard below is an explicit component witness.
++use super::*;
++use crate::colors_worker::with_forced_readiness;
++use crate::evaluator::with_forced_order_second_ready;
++use std::cell::RefCell;
++
++const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++const MIDDLE: &str = "r3k2r/ppp2ppp/2npbn2/3qp3/3PP3/2N1BN2/PPP2PPP/R2Q1RK1 b kq - 0 10";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Stage { Full, Demand, Ordered }
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Learned {
++    history: [[[u32; 64]; 6]; 2],
++    killers: [[Move; 2]; 65],
++    total: u32,
++}
++impl Learned {
++    fn read(learning: &policy::Learning) -> Self {
++        Self { history: learning.history, killers: learning.killers, total: learning.total }
++    }
++}
++
++#[derive(Clone, Debug)]
++struct Event {
++    stage: Stage, may_order: bool, prepared: bool, sorted: bool,
++    moves: Vec<Move>, learning: Learned, full: u64,
++}
++thread_local! { static TRACE: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) }; }
++
++pub(super) fn record(
++    ply: usize, stage: Stage, may_order: bool, prepared: bool, sorted: bool,
++    list: &MoveList, learning: &policy::Learning, full: u64,
++) {
++    if ply != 1 { return; }
++    TRACE.with(|cell| {
++        if let Some(events) = cell.borrow_mut().as_mut() {
++            events.push(Event { stage, may_order, prepared, sorted,
++                moves: if stage != Stage::Full || prepared { list.as_slice().to_vec() } else { Vec::new() },
++                learning: Learned::read(learning), full });
++        }
++    });
++}
++
++fn trace<R>(f: impl FnOnce() -> R) -> (R, Vec<Event>) {
++    struct Clear;
++    impl Drop for Clear { fn drop(&mut self) { TRACE.with(|cell| { cell.borrow_mut().take(); }); } }
++    TRACE.with(|cell| { assert!(cell.borrow().is_none()); *cell.borrow_mut() = Some(Vec::new()); });
++    let _clear = Clear;
++    let result = f();
++    let events = TRACE.with(|cell| cell.borrow_mut().take().unwrap());
++    (result, events)
++}
++
++struct Run { result: Result<i32, Stopped>, search: Search<true>, node: Node, events: Vec<Event> }
++
++fn configured(position: &Position, order: bool) -> Search<true> {
++    let mut search = Search::<true>::new(position);
++    search.config.tts_bytes = 65536;
++    search.evaluator.set_threads(3).unwrap();
++    search.evaluator.set_owner_local_inventory(true).unwrap();
++    search.evaluator.set_q_owner_local_inventory(true).unwrap();
++    search.evaluator.set_owner_local_order(order).unwrap();
++    search.ensure_table().unwrap();
++    search.bind_geometry_permission(position);
++    search
++}
++
++fn run_wide(order: bool, discard: bool) -> Run {
++    let position = Position::from_fen(MIDDLE).unwrap();
++    let previous = position.null_child();
++    assert!(!movegen::in_check(&position, position.side));
++    let mut legal = MoveList::new(); movegen::generate_legal(&position, &mut legal);
++    assert!(legal.len >= 32, "this controlled fixture must reach the width gate");
++    let mut search = configured(&position, order);
++    let (mut node, map) = search.prepare_root_with_influence(position);
++    for (index, &movement) in legal.as_slice().iter().enumerate() {
++        search.learning.record(&position, 1, (index % 3) as i32, Some(movement));
++    }
++    if !discard {
++        let table = search.remembered.as_mut().unwrap();
++        table.store(Store { query: Query { group: table.group_for(&position),
++            identity: position.secondary, ply: 1, target: 2, lower: -10000, upper: 10000 },
++            score: 0, move_hint: Some(legal.moves[2]), quiet_mate_checked: true, mark_depth: true });
++    }
++    let mut history = SearchHistory::new(&previous); history.push(&position, None);
++    search.begin_owned_sequence(Limits { nodes: Some(200000) });
++    let upper = if discard { -10000 } else { 10000 };
++    let (result, events) = trace(|| with_forced_readiness(false, ||
++        with_forced_order_second_ready(false, || search.test_visit_ordinary_activated(
++            &mut node, &mut history,
++            Request { ply: 1, depth: 1, lower: -10000, upper, previous_extension: 0,
++                iteration: 1, checked: Some(false) },
++            Predecessor { position: &previous, influence: &map, checked: false, movement: None },
++        ))));
++    assert_eq!(history.search_ply(), 1); history.pop();
++    Run { result, search, node, events }
++}
++
++fn event(run: &Run, stage: Stage) -> &Event {
++    let mut matching = run.events.iter().filter(|event| event.stage == stage);
++    let found = matching.next().expect("missing controlled owner stage");
++    assert!(matching.next().is_none());
++    found
++}
++
++fn equal_owner(a: &Run, b: &Run) {
++    assert_eq!(a.result, b.result);
++    assert_eq!(a.node, b.node);
++    assert_eq!(a.search.work(), b.search.work());
++    assert_eq!(a.search.stats, b.search.stats);
++    assert_eq!(a.search.evaluator.stats, b.search.evaluator.stats);
++    assert_eq!(Learned::read(&a.search.learning), Learned::read(&b.search.learning));
++    assert_eq!(&a.search.pv[1][..a.search.pv_len[1]], &b.search.pv[1][..b.search.pv_len[1]]);
++}
++
++#[test]
++fn owner_early_order_actual_pending_matches_native_order_and_current_learning() {
++    let off = run_wide(false, false);
++    let on = run_wide(true, false);
++    assert!(off.result.is_ok()); equal_owner(&on, &off);
++    let full = event(&on, Stage::Full);
++    assert!(full.may_order && full.prepared);
++    assert_eq!(full.sorted, !cfg!(feature = "branch-transactions"));
++    assert_eq!(full.moves, event(&on, Stage::Demand).moves);
++    if full.sorted { assert_eq!(full.moves, event(&on, Stage::Ordered).moves); }
++    assert_eq!(event(&on, Stage::Ordered).moves, event(&off, Stage::Ordered).moves);
++    assert_eq!(full.learning, event(&on, Stage::Demand).learning);
++    assert_eq!(full.learning, event(&on, Stage::Ordered).learning);
++    assert!(!event(&off, Stage::Full).sorted);
++    // Equal alpha/beta is a controlled bound-discard component witness, not a
++    // protocol reachability claim. Keep it in the same finite activation test.
++    let off = run_wide(false, true);
++    let on = run_wide(true, true);
++    equal_owner(&on, &off);
++    assert_eq!(on.result, Ok(-10000));
++    assert_eq!(on.search.stats.generated, 0);
++    assert_eq!(on.events.len(), 1);
++    assert_eq!(event(&on, Stage::Full).sorted, !cfg!(feature = "branch-transactions"));
++    assert!(!event(&off, Stage::Full).sorted);
++}
++
++#[test]
++fn owner_early_order_actual_null_continuation_uses_fresh_learning_and_late_order() {
++    fn run(order: bool) -> Run {
++        let root = Position::from_fen(START).unwrap();
++        let previous = root.null_child();
++        let position = previous.null_child();
++        let mut search = configured(&position, order);
++        let (mut node, map) = search.prepare_root_with_influence(position);
++        let score = search.evaluator.full(&mut node, &map, false).score;
++        assert!(score > 0);
++        let mut legal = MoveList::new(); movegen::generate_legal(&position, &mut legal);
++        // A native learning update gives a concrete victim for the null child's
++        // clear_next. This fixture witnesses null continuation, not width>=32.
++        search.learning.record(&position, 3, 1, Some(legal.moves[0]));
++        assert_ne!(search.learning.killers[3][0], Move::NONE);
++        let mut history = SearchHistory::new(&previous); history.push(&position, None);
++        search.begin_owned_sequence(Limits { nodes: Some(200000) });
++        let (result, events) = trace(|| with_forced_readiness(false, ||
++            with_forced_order_second_ready(false, || search.test_visit_ordinary_activated(
++                &mut node, &mut history,
++                Request { ply: 1, depth: 3, lower: score - 1, upper: score,
++                    previous_extension: 0, iteration: 4, checked: Some(false) },
++                Predecessor { position: &previous, influence: &map, checked: false, movement: None },
++            ))));
++        assert_eq!(history.search_ply(), 1); history.pop();
++        assert!(search.stats.null_trials > 0);
++        Run { result, search, node, events }
++    }
++    let off = run(false); let on = run(true);
++    assert!(off.result.is_ok()); equal_owner(&on, &off);
++    let full = event(&on, Stage::Full);
++    let demand = event(&on, Stage::Demand);
++    assert!(full.prepared && !full.may_order && !full.sorted && !demand.sorted);
++    assert!(demand.full > full.full, "actual descendant FULL must interpose");
++    assert_ne!(full.learning.killers[3], demand.learning.killers[3]);
++    assert_eq!(event(&on, Stage::Ordered).moves, event(&off, Stage::Ordered).moves);
++    assert_eq!(demand.learning, event(&on, Stage::Ordered).learning);
++}
++
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -150,0 +151,4 @@
++    }
++
++    pub fn set_owner_local_order(&mut self, enabled: bool) -> Result<(), String> {
++        self.search.as_mut().ok_or("search is currently active")?.evaluator.set_owner_local_order(enabled)

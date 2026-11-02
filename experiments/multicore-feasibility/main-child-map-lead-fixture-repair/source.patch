@@ -1,0 +1,648 @@
+--- a/src/bin/rook2.rs
++++ b/src/bin/rook2.rs
+@@ -70,0 +71,22 @@
++    let lead_mode=match std::env::var("ROOK2_MAIN_CHILD_MAP_LEAD_MODE") {
++        Ok(value) if value=="off"=>rook2::main_child_map_lead::Mode::Off,
++        Ok(value) if value=="counters"=>rook2::main_child_map_lead::Mode::Counters,
++        Ok(value) if value=="timed"=>rook2::main_child_map_lead::Mode::Timed,
++        Err(std::env::VarError::NotPresent)=>rook2::main_child_map_lead::Mode::Off,
++        _=>return Err(Failure::Message("rook2: invalid ROOK2_MAIN_CHILD_MAP_LEAD_MODE\n".into())),
++    };
++    let lead_report=if let Some(value)=std::env::var_os("ROOK2_MAIN_CHILD_MAP_LEAD_REPORT") {
++        let supplied=std::path::PathBuf::from(value);
++        if !supplied.is_absolute() {return Err(Failure::Message("rook2: MAIN lead report must be absolute\n".into()));}
++        let parent=supplied.parent().ok_or_else(||Failure::Message("rook2: invalid MAIN lead report path\n".into()))?.canonicalize()?;
++        let filename=supplied.file_name().ok_or_else(||Failure::Message("rook2: invalid MAIN lead report filename\n".into()))?;
++        let path=parent.join(filename);
++        if !parent.starts_with("/home/legolas/rook2-experiments") || path.symlink_metadata().is_ok() {
++            return Err(Failure::Message("rook2: MAIN lead report must be fresh under external experiments\n".into()));
++        }
++        Some(path)
++    } else {None};
++    if lead_mode!=rook2::main_child_map_lead::Mode::Off && lead_report.is_none() {
++        return Err(Failure::Message("rook2: enabled MAIN lead observation requires explicit report path\n".into()));
++    }
++    rook2::main_child_map_lead::init(lead_mode).map_err(|e|Failure::Message(format!("rook2: {e}\n")))?;
+@@ -174,0 +197,5 @@
++    if let Some(path)=lead_report {
++        let report=rook2::main_child_map_lead::snapshot().to_json();
++        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
++        writeln!(file,"{report}")?;
++    }
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -666,0 +667,9 @@
++        &mut self, position: &Position, scratch: &'a mut Option<Influence>, coherent_geometry: bool,
++    ) -> &'a Influence {
++        self.ensure_influence_for_main(position, scratch, coherent_geometry, None,
++            crate::main_child_map_lead::Demand::Normal)
++    }
++
++    /// Diagnostic ticket is explicit and local to the actual MAIN caller. A
++    /// supplied Some is authoritative and produces no demand/build observation.
++    pub(crate) fn ensure_influence_for_main<'a>(
+@@ -670,0 +680,2 @@
++        mut activation: Option<&mut crate::main_child_map_lead::Activation>,
++        demand: crate::main_child_map_lead::Demand,
+@@ -671,0 +683 @@
++        use crate::main_child_map_lead::Source;
+@@ -672,0 +685 @@
++            if let Some(t)=activation.as_deref_mut() {t.demand(demand);}
+@@ -679 +692,5 @@
+-            *scratch = Some(if let Some(map)=prepared {map} else if coherent_geometry {
++            *scratch = Some(if let Some(map)=prepared {
++                if let Some(t)=activation.as_deref_mut() {t.build_start(Source::Prepared);}
++                map
++            } else if coherent_geometry {
++                let start=activation.as_deref_mut().and_then(|t|t.build_start(Source::Coherent));
+@@ -680,0 +698 @@
++                if let Some(t)=activation.as_deref_mut() {t.build_end(start);}
+@@ -685 +703,4 @@
+-                Influence::build(position)
++                let start=activation.as_deref_mut().and_then(|t|t.build_start(Source::Scalar));
++                let map=Influence::build(position);
++                if let Some(t)=activation.as_deref_mut() {t.build_end(start);}
++                map
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,0 +24 @@
++pub mod main_child_map_lead;
+--- /dev/null
++++ b/src/main_child_map_lead.rs
+@@ -0,0 +1,285 @@
++//! Sparse MAIN-first-attempt diagnostic; no worker, stream, catalog or timing claim.
++//! A linear owner-local activation is passed explicitly to its own ordinary body
++//! and two ensure sites. No global "next map", ply lookup or borrowed observer
++//! state crosses a numerical operation, callback or recursive entry.
++use std::cell::{Cell, RefCell};
++use std::fmt::Write;
++
++pub const STRIDE:u64=256;
++const BINS:usize=64;
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub enum Mode {Off,Counters,Timed}
++impl Mode {fn name(self)->&'static str {match self {Self::Off=>"off",Self::Counters=>"counters",Self::Timed=>"timed"}}}
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub struct Distribution {pub samples:u64,pub sum_ns:u64,pub min_ns:u64,pub max_ns:u64,pub histogram:[u64;BINS]}
++impl Distribution {
++    const EMPTY:Self=Self{samples:0,sum_ns:0,min_ns:0,max_ns:0,histogram:[0;BINS]};
++    fn add(&mut self,n:u64)->bool {
++        if self.samples==0 || n<self.min_ns {self.min_ns=n;}self.max_ns=self.max_ns.max(n);
++        bump(&mut self.samples,1)&bump(&mut self.sum_ns,n)&bump(&mut self.histogram[bin(n)],1)
++    }
++    fn json(&self)->String {format!("{{\"samples\":{},\"sum_ns\":{},\"min_ns\":{},\"max_ns\":{},\"histogram\":{:?}}}",self.samples,self.sum_ns,self.min_ns,self.max_ns,self.histogram)}
++}
++fn bin(n:u64)->usize {n.max(1).ilog2() as usize}
++fn bump(value:&mut u64,n:u64)->bool {if let Some(v)=value.checked_add(n) {*value=v;true}else{*value=u64::MAX;false}}
++// Sticky bits: overflow, clock/order, ticket/lifecycle, unexpected source/path.
++const OVERFLOW:u64=1;const CLOCK:u64=2;const TICKET:u64=4;const PATH:u64=8;
++
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub(crate) enum Demand {Fast,Normal}
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub(crate) enum Source {Coherent,Scalar,Prepared}
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub(crate) enum BeforeMap {DirectQ,Charge,Draw,Tt}
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++enum Resolution {Pending,NoMap(BeforeMap),Demand(Demand,Source)}
++#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
++pub struct Counts {
++    pub first_attempts:u64,pub ordinary_bound:u64,pub direct_q:u64,pub frontier_skips:u64,pub retries:u64,
++    pub selected:u64,pub settled:u64,pub charge_stop:u64,pub draw:u64,pub tt:u64,
++    pub fast_demand:u64,pub normal_demand:u64,pub coherent:u64,pub scalar:u64,pub prepared:u64,
++    pub selected_no_map:u64,pub selected_demanded:u64,pub selected_rejected:u64,
++    pub demanded_ok:u64,pub demanded_error:u64,pub q_ok:u64,pub q_error:u64,
++    /// Stopped variants: node_limit, work_poll, iio, host_stop, host_abort, host_io.
++    pub charge_stops:[u64;6],pub demanded_stops:[u64;6],pub q_stops:[u64;6],
++    /// Contemplated ordinary-bound coherent owned-child policy only: one request
++    /// and one retire per candidate; result at its own demand, discard otherwise.
++    pub policy_requests:u64,pub policy_results:u64,pub policy_discards:u64,
++}
++#[derive(Clone,Debug,PartialEq,Eq)]
++pub struct Samples {
++    pub paired:u64,pub child:Distribution,pub lead_pre:Distribution,pub lead_owned:Distribution,pub map:Distribution,
++    pub min_pre_map:Distribution,pub min_owned_map:Distribution,
++    /// Row lead bin, column actual map-build bin; bin0 includes0/1ns.
++    pub joint_pre_map:[[u64;BINS];BINS],pub joint_owned_map:[[u64;BINS];BINS],
++}
++impl Samples {
++    const EMPTY:Self=Self{paired:0,child:Distribution::EMPTY,lead_pre:Distribution::EMPTY,
++        lead_owned:Distribution::EMPTY,map:Distribution::EMPTY,min_pre_map:Distribution::EMPTY,
++        min_owned_map:Distribution::EMPTY,joint_pre_map:[[0;BINS];BINS],joint_owned_map:[[0;BINS];BINS]};
++    fn add(&mut self,child:u64,pre:u64,owned:u64,map:u64)->bool {
++        bump(&mut self.paired,1)&self.child.add(child)&self.lead_pre.add(pre)&self.lead_owned.add(owned)&self.map.add(map)
++        &self.min_pre_map.add(pre.min(map))&self.min_owned_map.add(owned.min(map))
++        &bump(&mut self.joint_pre_map[bin(pre)][bin(map)],1)&bump(&mut self.joint_owned_map[bin(owned)][bin(map)],1)
++    }
++}
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub struct Selected {pub depth:u8,pub root_index:usize,pub score:i32,pub search_units:u64,pub elapsed_cs:u32,pub movement:Option<u16>}
++#[derive(Clone,Copy,Debug,PartialEq,Eq)]
++pub struct SearchOutcome {
++    pub n:u64,pub r:u64,pub completed_mask:u64,pub last_iteration_depth:u8,
++    pub stop_point:&'static str,pub stop_depth:u8,pub stop_root_index:Option<usize>,
++    pub stop_reason:&'static str,pub stop_elapsed_cs:u32,pub selected:Option<Selected>,pub publications:usize,
++}
++#[derive(Clone,Debug)]
++pub struct Report {
++    pub mode:Mode,pub initialized:bool,pub closed:bool,pub owner_tid:i32,pub errors:u64,
++    pub in_flight:u64,pub counts:Counts,pub bracket:Distribution,pub samples:Samples,pub outcome:Option<SearchOutcome>,
++}
++impl Report {
++    fn empty()->Self {Self{mode:Mode::Off,initialized:false,closed:false,owner_tid:0,errors:0,
++        in_flight:0,counts:Counts::default(),bracket:Distribution::EMPTY,samples:Samples::EMPTY,outcome:None}}
++    pub fn valid(&self)->bool {self.initialized&&self.closed&&self.in_flight==0&&self.errors==0&&self.outcome.is_some()}
++    pub fn to_json(&self)->String {
++        let c=&self.counts;
++        let mut out=format!("{{\"schema\":\"rook2-main-child-map-lead-v1\",\"mode\":\"{}\",\"stride\":{},\"initialized\":{},\"closed\":{},\"valid\":{},\"owner_tid\":{},\"errors\":{},\"in_flight\":{},\"features\":{{\"branch_transactions\":{},\"child_preparation\":{}}},\"bracket\":{},\"counts\":{{",
++            self.mode.name(),STRIDE,self.initialized,self.closed,self.valid(),self.owner_tid,self.errors,self.in_flight,
++            cfg!(feature="branch-transactions"),cfg!(feature="child-preparation"),self.bracket.json());
++        let fields=[("first_attempts",c.first_attempts),("ordinary_bound",c.ordinary_bound),("direct_q",c.direct_q),
++            ("frontier_skips",c.frontier_skips),("retries",c.retries),("selected",c.selected),("settled",c.settled),
++            ("charge_stop",c.charge_stop),("draw",c.draw),("tt",c.tt),("fast_demand",c.fast_demand),
++            ("normal_demand",c.normal_demand),("coherent",c.coherent),("scalar",c.scalar),("prepared",c.prepared),
++            ("selected_no_map",c.selected_no_map),("selected_demanded",c.selected_demanded),("selected_rejected",c.selected_rejected),
++            ("demanded_ok",c.demanded_ok),("demanded_error",c.demanded_error),("q_ok",c.q_ok),("q_error",c.q_error),
++            ("policy_requests",c.policy_requests),("policy_results",c.policy_results),("policy_discards",c.policy_discards)];
++        for (index,(name,value)) in fields.into_iter().enumerate() {if index!=0 {out.push(',');}write!(out,"\"{name}\":{value}").unwrap();}
++        write!(out,",\"charge_stops\":{:?},\"demanded_stops\":{:?},\"q_stops\":{:?}}},\"samples\":{{\"paired\":{},\"child\":{},\"lead_pre\":{},\"lead_owned\":{},\"map\":{},\"min_pre_map\":{},\"min_owned_map\":{},\"joint_pre_map\":{:?},\"joint_owned_map\":{:?}}},",
++            c.charge_stops,c.demanded_stops,c.q_stops,self.samples.paired,self.samples.child.json(),self.samples.lead_pre.json(),
++            self.samples.lead_owned.json(),self.samples.map.json(),self.samples.min_pre_map.json(),self.samples.min_owned_map.json(),
++            self.samples.joint_pre_map,self.samples.joint_owned_map).unwrap();
++        write!(out,"\"owned_policy\":{{\"request_position_bytes\":{},\"result_map_bytes\":{},\"retirements\":{},\"descriptor_and_transport_cost_measured\":false}},\"outcome\":",
++            std::mem::size_of::<crate::position::Position>(),std::mem::size_of::<crate::influence::Influence>(),
++            c.policy_results.saturating_add(c.policy_discards)).unwrap();
++        if let Some(s)=self.outcome {
++            write!(out,"{{\"N\":{},\"R\":{},\"completedIterationsMask\":{},\"lastIterationDepth\":{},\"stopPoint\":\"{}\",\"stopDepth\":{},\"stopRootIndex\":{},\"stopReason\":{},\"stopElapsedCs\":{},\"publications\":{},\"selected\":",
++                s.n,s.r,s.completed_mask,s.last_iteration_depth,s.stop_point,s.stop_depth,number(s.stop_root_index),quote(s.stop_reason),s.stop_elapsed_cs,s.publications).unwrap();
++            if let Some(c)=s.selected {write!(out,"{{\"depth\":{},\"rootIndex\":{},\"score\":{},\"searchUnits\":{},\"elapsedCs\":{},\"move\":{}}}",c.depth,c.root_index,c.score,c.search_units,c.elapsed_cs,number(c.movement)).unwrap();}
++            else {out.push_str("null");}out.push('}');
++        } else {out.push_str("null");}out.push('}');out
++    }
++}
++fn number<T:std::fmt::Display>(value:Option<T>)->String {value.map_or_else(||"null".into(),|v|v.to_string())}
++fn quote(text:&str)->String {
++    let mut out=String::from("\"");
++    for c in text.chars() {match c {'"'=>out.push_str("\\\""),'\\'=>out.push_str("\\\\"),
++        c if c<' '=>write!(out,"\\u{:04x}",c as u32).unwrap(),c=>out.push(c)}}
++    out.push('"');out
++}
++struct State {report:Report,generation:u64,next_id:u64,started:bool,initial_errors:u64}
++impl State {fn new()->Self {Self{report:Report::empty(),generation:0,next_id:0,started:false,initial_errors:0}}}
++thread_local! {
++    static MODE:Cell<Mode>=const{Cell::new(Mode::Off)};
++    static STATE:RefCell<State>=RefCell::new(State::new());
++}
++#[repr(C)]struct Timespec {seconds:std::ffi::c_long,nanoseconds:std::ffi::c_long}
++extern "C" {fn clock_gettime(clock:i32,time:*mut Timespec)->i32;fn gettid()->i32;}
++fn now()->Option<u64> {
++    let mut t=Timespec{seconds:0,nanoseconds:0};
++    if unsafe{clock_gettime(1,&mut t)}!=0 || t.seconds<0 || !(0..1_000_000_000).contains(&t.nanoseconds) {return None;}
++    (t.seconds as u64).checked_mul(1_000_000_000)?.checked_add(t.nanoseconds as u64)
++}
++fn count(f:impl FnOnce(&mut Counts)->bool) {
++    if MODE.with(Cell::get)==Mode::Off {return;}
++    STATE.with(|s|{let mut s=s.borrow_mut();if !f(&mut s.report.counts) {s.report.errors|=OVERFLOW;}});
++}
++pub(crate) fn frontier_skip() {count(|c|bump(&mut c.frontier_skips,1));}
++pub(crate) fn retry() {count(|c|bump(&mut c.retries,1));}
++
++/// Linear, !Send/!Sync. Timestamps and scalars only; it never borrows Search,
++/// Node, scratch, or TLS storage. An unclosed drop is an explicit sticky error.
++#[must_use]
++pub(crate) struct Activation {
++    generation:u64,id:u64,ply:usize,ordinary:bool,eligible:bool,selected:bool,
++    t0:Option<u64>,tc:Option<u64>,td:Option<u64>,map_ns:Option<u64>,
++    child_done:bool,resolution:Resolution,bad_clock:bool,bad_path:bool,finished:bool,
++    _owner:std::marker::PhantomData<*mut ()>,
++}
++pub(crate) fn begin_main(ply:usize,ordinary:bool,coherent:bool)->Option<Activation> {
++    let mode=MODE.with(Cell::get);if mode==Mode::Off {return None;}
++    let (generation,id,selected,eligible)=STATE.with(|s| {
++        let mut s=s.borrow_mut();let mut ok=bump(&mut s.next_id,1);
++        ok&=bump(&mut s.report.in_flight,1);let c=&mut s.report.counts;
++        ok&=bump(&mut c.first_attempts,1);
++        if ordinary {ok&=bump(&mut c.ordinary_bound,1);}else{ok&=bump(&mut c.direct_q,1);}
++        let selected=ordinary&&mode==Mode::Timed&&c.ordinary_bound%STRIDE==0;
++        let eligible=ordinary&&coherent&&!cfg!(feature="child-preparation");
++        if eligible {ok&=bump(&mut c.policy_requests,1);}
++        if selected {ok&=bump(&mut c.selected,1);}
++        if !ok {s.report.errors|=OVERFLOW;}
++        (s.generation,s.next_id,selected,eligible)
++    });
++    // Timestamp after counter/bookkeeping work, immediately before native child.
++    let t0=if selected {now()}else{None};
++    Some(Activation{generation,id,ply,ordinary,eligible,selected,t0,tc:None,td:None,map_ns:None,
++        child_done:false,resolution:Resolution::Pending,bad_clock:selected&&t0.is_none(),bad_path:false,finished:false,
++        _owner:std::marker::PhantomData})
++}
++pub(crate) fn child_built(ticket:&mut Option<Activation>) {
++    if let Some(t)=ticket {let tc=if t.selected {now()}else{None};
++        if t.child_done {t.bad_path=true;}t.child_done=true;t.tc=tc;
++        if t.selected&&(tc.is_none() || t.t0.zip(tc).is_some_and(|(a,b)|b<a)) {t.bad_clock=true;}
++    }
++}
++pub(crate) fn entered(ticket:&mut Option<Activation>,ply:usize,ordinary:bool) {
++    if let Some(t)=ticket {if t.ply!=ply||t.ordinary!=ordinary||!t.child_done {t.bad_path=true;}}
++}
++pub(crate) fn before_map(ticket:&mut Option<Activation>,why:BeforeMap) {
++    if let Some(t)=ticket {
++        if t.resolution!=Resolution::Pending || (why==BeforeMap::DirectQ)==t.ordinary {t.bad_path=true;}
++        t.resolution=Resolution::NoMap(why);
++    }
++}
++impl Activation {
++    pub(crate) fn demand(&mut self,why:Demand) {
++        let td=if self.selected {now()}else{None};
++        if !self.ordinary||self.resolution!=Resolution::Pending||!self.child_done {self.bad_path=true;}
++        self.td=td;self.resolution=Resolution::Demand(why,Source::Prepared);
++        if self.selected&&td.is_none() {self.bad_clock=true;}
++    }
++    pub(crate) fn build_start(&mut self,source:Source)->Option<u64> {
++        if let Resolution::Demand(why,_) = self.resolution {self.resolution=Resolution::Demand(why,source);}
++        else {self.bad_path=true;}
++        if self.selected&&source!=Source::Prepared {now()}else{None}
++    }
++    pub(crate) fn build_end(&mut self,start:Option<u64>) {
++        if !self.selected {return;}
++        let stop=now();self.map_ns=start.and_then(|a|stop.and_then(|b|b.checked_sub(a)));
++        if self.map_ns.is_none() {self.bad_clock=true;}
++    }
++}
++fn stop_index(stop:&crate::quiescence::Stopped)->usize {use crate::quiescence::Stopped;match stop {
++    Stopped::NodeLimit(_)=>0,Stopped::WorkPoll=>1,Stopped::InternalIterativeOrdering=>2,
++    Stopped::HostStop=>3,Stopped::HostAbort=>4,Stopped::HostIo(_)=>5,
++}}
++pub(crate) fn complete(ticket:Option<Activation>,returned:&Result<i32,crate::quiescence::Stopped>) {
++    let Some(mut t)=ticket else{return;};t.finished=true;
++    STATE.with(|s| {
++        let mut s=s.borrow_mut();let mut errors=0;let mut ok=true;
++        if t.generation!=s.generation||t.id==0||s.report.in_flight==0 {errors|=TICKET;}
++        else{s.report.in_flight-=1;}
++        if t.bad_clock {errors|=CLOCK;}if t.bad_path {errors|=PATH;}
++        let c=&mut s.report.counts;ok&=bump(&mut c.settled,1);
++        match t.resolution {
++            Resolution::Pending=>errors|=PATH,
++            Resolution::NoMap(why)=>{
++                match why {
++                    BeforeMap::DirectQ=>if let Err(stop)=returned {ok&=bump(&mut c.q_error,1);ok&=bump(&mut c.q_stops[stop_index(stop)],1);}else{ok&=bump(&mut c.q_ok,1);},
++                    BeforeMap::Charge=>{ok&=bump(&mut c.charge_stop,1);if let Err(stop)=returned {ok&=bump(&mut c.charge_stops[stop_index(stop)],1);}else{errors|=PATH;}},
++                    BeforeMap::Draw=>{ok&=bump(&mut c.draw,1);if returned.is_err(){errors|=PATH;}},
++                    BeforeMap::Tt=>{ok&=bump(&mut c.tt,1);if returned.is_err(){errors|=PATH;}},
++                }
++                if t.selected {ok&=bump(&mut c.selected_no_map,1);}
++                if t.eligible {ok&=bump(&mut c.policy_discards,1);}
++            }
++            Resolution::Demand(why,source)=>{
++                ok&=match why {Demand::Fast=>bump(&mut c.fast_demand,1),Demand::Normal=>bump(&mut c.normal_demand,1)};
++                ok&=match source {Source::Coherent=>bump(&mut c.coherent,1),Source::Scalar=>bump(&mut c.scalar,1),Source::Prepared=>bump(&mut c.prepared,1)};
++                if let Err(stop)=returned {ok&=bump(&mut c.demanded_error,1);ok&=bump(&mut c.demanded_stops[stop_index(stop)],1);}else{ok&=bump(&mut c.demanded_ok,1);}
++                if t.eligible {ok&=bump(&mut c.policy_results,1);if source!=Source::Coherent {errors|=PATH;}}
++                if t.selected {
++                    ok&=bump(&mut c.selected_demanded,1);
++                    let paired=t.t0.zip(t.tc).zip(t.td).zip(t.map_ns).and_then(|(((a,b),d),m)|Some((b.checked_sub(a)?,d.checked_sub(a)?,d.checked_sub(b)?,m)));
++                    if source==Source::Coherent && !t.bad_clock && !t.bad_path {
++                        if let Some((child,pre,owned,map))=paired {ok&=s.report.samples.add(child,pre,owned,map);}
++                        else {errors|=CLOCK;ok&=bump(&mut s.report.counts.selected_rejected,1);}
++                    } else {ok&=bump(&mut s.report.counts.selected_rejected,1);}
++                }
++            }
++        }
++        if !ok {errors|=OVERFLOW;}s.report.errors|=errors;
++    });
++}
++impl Drop for Activation {fn drop(&mut self) {
++    if !self.finished {STATE.with(|s|{let mut s=s.borrow_mut();s.report.errors|=TICKET;
++        if self.generation==s.generation&&s.report.in_flight>0{s.report.in_flight-=1;}});}
++}}
++/// Cold init resolves the timing path and reports raw empty brackets in every
++/// mode. No subtraction or clock precision claim is made.
++pub fn init(mode:Mode)->Result<(),&'static str> {
++    if STATE.with(|s|s.borrow().report.in_flight!=0) {return Err("MAIN lead init with live activation");}
++    MODE.with(|m|m.set(Mode::Off));
++    let mut bracket=Distribution::EMPTY;let mut errors=0;
++    for _ in 0..STRIDE {if let Some(ns)=now().and_then(|a|now().and_then(|b|b.checked_sub(a))) {
++        if !bracket.add(ns) {errors|=OVERFLOW;}
++    }else{errors|=CLOCK;}}
++    STATE.with(|s| {let mut s=s.borrow_mut();let generation=s.generation;let next=s.next_id;
++        *s=State::new();s.generation=generation;s.next_id=next;s.initial_errors=errors;
++        s.report.mode=mode;s.report.initialized=true;s.report.owner_tid=unsafe{gettid()};s.report.bracket=bracket;s.report.errors=errors;
++    });
++    if errors==0 {Ok(())}else{Err("MAIN lead cold clock/bracket failure")}
++}
++pub fn begin_search() {
++    let mode=STATE.with(|s| {let mut s=s.borrow_mut();
++        let bad=!s.report.initialized||s.report.in_flight!=0||(s.started&&!s.report.closed);
++        let mode=s.report.mode;let initialized=s.report.initialized;let owner=s.report.owner_tid;let bracket=s.report.bracket;
++        s.report=Report::empty();s.report.mode=mode;s.report.initialized=initialized;s.report.owner_tid=owner;s.report.bracket=bracket;
++        s.report.errors=s.initial_errors|if bad {TICKET}else{0};s.started=true;
++        if !bump(&mut s.generation,1) {s.report.errors|=OVERFLOW;}mode
++    });MODE.with(|m|m.set(mode));
++}
++pub fn finish_search(outcome:&crate::timed::Outcome) {
++    MODE.with(|m|m.set(Mode::Off));let mut mask=0u64;let mut bad=false;
++    for i in outcome.iterations.iter().filter(|i|i.complete) {if let Some(bit)=1u64.checked_shl(i.depth as u32) {if mask&bit!=0 {bad=true;}mask|=bit;}else{bad=true;}}
++    let stop=&outcome.stop;
++    let meta=SearchOutcome{n:stop.work.charged_search_units,r:stop.work.charged_relation_queries,completed_mask:mask,
++        last_iteration_depth:outcome.iterations.last().map_or(0,|i|i.depth),stop_point:match stop.point {crate::timed::Point::Root=>"root",crate::timed::Point::Iteration=>"iteration",crate::timed::Point::Poll=>"poll"},
++        stop_depth:stop.depth,stop_root_index:stop.root_index,stop_reason:stop.reason,stop_elapsed_cs:stop.elapsed_cs,
++        selected:outcome.result.as_ref().map(|c|Selected{depth:c.depth,root_index:c.root_index,score:c.score,search_units:c.search_id,elapsed_cs:c.elapsed_cs,movement:c.pv.first().map(|m|m.0)}),publications:outcome.publications.len()};
++    STATE.with(|s| {let mut s=s.borrow_mut();if !s.started||s.report.closed||s.report.in_flight!=0 {s.report.errors|=TICKET;}
++        if bad{s.report.errors|=PATH;}s.report.outcome=Some(meta);s.report.closed=true;});
++}
++pub fn snapshot()->Report {STATE.with(|s|s.borrow().report.clone())}
++
++#[cfg(test)]
++#[path="main_child_map_lead/tests.rs"]
++mod tests;
+--- /dev/null
++++ b/src/main_child_map_lead/tests.rs
+@@ -0,0 +1,127 @@
++use super::*;
++use crate::quiescence::Stopped;
++const START:&str="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++fn no_map(why:BeforeMap,result:Result<i32,Stopped>) {
++    let mut t=begin_main(2,true,true);child_built(&mut t);entered(&mut t,2,true);
++    before_map(&mut t,why);complete(t,&result);
++}
++fn prime() {for _ in 1..STRIDE {no_map(BeforeMap::Draw,Ok(0));}}
++fn fake_pair(t:&mut Option<Activation>,why:Demand) {
++    let t=t.as_mut().unwrap();assert!(t.selected);
++    t.t0=Some(100);t.tc=Some(130);t.td=Some(180);t.map_ns=Some(60);
++    t.resolution=Resolution::Demand(why,Source::Coherent);
++}
++
++#[test]
++fn main_child_map_lead_stride_and_joint_ceiling_accounting() {
++    for mode in [Mode::Off,Mode::Counters,Mode::Timed] {
++        init(mode).unwrap();begin_search();prime();
++        let mut t=begin_main(2,true,true);child_built(&mut t);entered(&mut t,2,true);
++        if mode==Mode::Timed {fake_pair(&mut t,Demand::Fast);}
++        else if let Some(t)=t.as_mut() {t.demand(Demand::Fast);t.build_start(Source::Coherent);}
++        complete(t,&Ok(7));let r=snapshot();
++        assert_eq!(r.errors,0);assert_eq!(r.in_flight,0);
++        if mode==Mode::Off {assert_eq!(r.counts,Counts::default());continue;}
++        assert_eq!((r.counts.ordinary_bound,r.counts.settled),(256,256));
++        assert_eq!((r.counts.draw,r.counts.fast_demand),(255,1));
++        assert_eq!((r.counts.policy_requests,r.counts.policy_discards,r.counts.policy_results),
++            if cfg!(feature="child-preparation") {(0,0,0)}else{(256,255,1)});
++        assert_eq!(r.counts.selected,if mode==Mode::Timed {1}else{0});
++        assert_eq!(r.samples.paired,r.counts.selected);
++        if mode==Mode::Timed {
++            assert_eq!((r.samples.child.sum_ns,r.samples.lead_pre.sum_ns,r.samples.lead_owned.sum_ns,r.samples.map.sum_ns),(30,80,50,60));
++            assert_eq!((r.samples.min_pre_map.sum_ns,r.samples.min_owned_map.sum_ns),(60,50));
++            assert_eq!(r.samples.joint_pre_map[bin(80)][bin(60)],1);
++            assert_eq!(r.samples.joint_owned_map[bin(50)][bin(60)],1);
++        }
++    }
++    init(Mode::Off).unwrap();
++}
++
++#[test]
++fn main_child_map_lead_nested_tickets_do_not_capture_other_frames() {
++    init(Mode::Timed).unwrap();begin_search();prime();
++    let mut outer=begin_main(2,true,true);child_built(&mut outer);entered(&mut outer,2,true);
++    assert!(outer.as_ref().unwrap().selected);
++    prime();let mut inner=begin_main(3,true,true);child_built(&mut inner);entered(&mut inner,3,true);
++    assert_ne!(outer.as_ref().unwrap().id,inner.as_ref().unwrap().id);
++    fake_pair(&mut inner,Demand::Normal);complete(inner,&Err(Stopped::HostStop));
++    // Artificially interpose a different frame, then return outer without a map.
++    // No global pending ticket may attribute inner's map to outer.
++    assert_eq!(outer.as_ref().unwrap().resolution,Resolution::Pending);
++    before_map(&mut outer,BeforeMap::Tt);complete(outer,&Ok(3));
++    let r=snapshot();assert_eq!(r.errors,0);assert_eq!(r.in_flight,0);
++    assert_eq!((r.counts.selected,r.counts.selected_no_map,r.counts.selected_demanded),(2,1,1));
++    assert_eq!((r.samples.paired,r.counts.demanded_error,r.counts.demanded_stops[3]),(1,1,1));
++    init(Mode::Off).unwrap();
++}
++
++#[test]
++fn main_child_map_lead_early_returns_q_and_retry_domains() {
++    init(Mode::Counters).unwrap();begin_search();
++    no_map(BeforeMap::Charge,Err(Stopped::HostAbort));
++    no_map(BeforeMap::Draw,Ok(0));no_map(BeforeMap::Tt,Ok(42));
++    let mut q=begin_main(2,false,true);child_built(&mut q);entered(&mut q,2,false);
++    before_map(&mut q,BeforeMap::DirectQ);
++    // Other Q-frame builds have no explicit ticket and cannot resolve q.
++    let p=crate::position::Position::from_fen(START).unwrap();
++    let mut e=crate::evaluator::Evaluator::<true>::new(&p);
++    e.ensure_influence_for_search(&p,&mut None,true);
++    complete(q,&Ok(1));retry();frontier_skip();
++    let r=snapshot();assert_eq!(r.errors,0);
++    assert_eq!((r.counts.first_attempts,r.counts.ordinary_bound,r.counts.direct_q),(4,3,1));
++    assert_eq!((r.counts.charge_stop,r.counts.draw,r.counts.tt,r.counts.q_ok),(1,1,1,1));
++    assert_eq!((r.counts.charge_stops[4],r.counts.retries,r.counts.frontier_skips),(1,1,1));
++    assert_eq!((r.counts.policy_requests,r.counts.policy_discards,r.counts.policy_results),
++        if cfg!(feature="child-preparation") {(0,0,0)}else{(3,3,0)});
++    assert_eq!(r.counts.fast_demand+r.counts.normal_demand,0);
++    init(Mode::Off).unwrap();
++}
++
++#[test]
++fn main_child_map_lead_actual_builder_and_supplied_map_preserve_demand() {
++    use crate::influence::Influence;
++    let p=crate::position::Position::from_fen(START).unwrap();
++    let mut e=crate::evaluator::Evaluator::<true>::new(&p);
++    init(Mode::Timed).unwrap();begin_search();prime();
++    let mut t=begin_main(2,true,true);child_built(&mut t);entered(&mut t,2,true);
++    let mut scratch=None;
++    let actual=*e.ensure_influence_for_main(&p,&mut scratch,true,t.as_mut(),Demand::Normal);
++    assert_eq!(actual,Influence::build_coherent(&p));
++    let first=e.stats.influence_builds;let td=t.as_ref().unwrap().td;let m=t.as_ref().unwrap().map_ns;
++    assert_eq!(*e.ensure_influence_for_main(&p,&mut scratch,true,t.as_mut(),Demand::Fast),actual);
++    assert_eq!(e.stats.influence_builds,first);assert_eq!(t.as_ref().unwrap().td,td);assert_eq!(t.as_ref().unwrap().map_ns,m);
++    complete(t,&Ok(9));let r=snapshot();assert_eq!(r.errors,0);assert_eq!(r.samples.paired,1);
++    let mut untouched=begin_main(2,true,true);child_built(&mut untouched);
++    e.ensure_influence_for_main(&p,&mut scratch,true,untouched.as_mut(),Demand::Normal);
++    assert_eq!(untouched.as_ref().unwrap().resolution,Resolution::Pending);
++    before_map(&mut untouched,BeforeMap::Draw);complete(untouched,&Ok(0));
++    assert_eq!(snapshot().counts.normal_demand,1);
++    init(Mode::Off).unwrap();
++}
++
++#[test]
++fn main_child_map_lead_pairing_failures_and_overflow_are_sticky() {
++    init(Mode::Counters).unwrap();begin_search();
++    let mut t=begin_main(2,true,true);child_built(&mut t);entered(&mut t,3,true);
++    before_map(&mut t,BeforeMap::Draw);complete(t,&Ok(0));assert_ne!(snapshot().errors&PATH,0);
++    init(Mode::Counters).unwrap();begin_search();drop(begin_main(2,true,true));
++    assert_ne!(snapshot().errors&TICKET,0);assert_eq!(snapshot().in_flight,0);
++    init(Mode::Counters).unwrap();begin_search();
++    STATE.with(|s|s.borrow_mut().report.counts.retries=u64::MAX);retry();assert_ne!(snapshot().errors&OVERFLOW,0);
++    init(Mode::Off).unwrap();
++}
++
++#[test]
++fn main_child_map_lead_off_outcome_and_cold_json() {
++    let outcome=crate::timed::Outcome {seed:7,initial_candidates:vec![],iterations:vec![
++        crate::timed::Iteration{depth:1,complete:true,steps:vec![]}],checks:vec![],
++        stop:crate::timed::Stop{point:crate::timed::Point::Poll,depth:2,root_index:Some(3),
++            work:crate::quiescence::Work{charged_search_units:12,charged_relation_queries:19},elapsed_cs:5,pending:None,reason:"test\"stop"},
++        result:Some(crate::timed::Capture{depth:1,root_index:2,score:-3,pv:vec![crate::types::Move(123)],search_id:11,elapsed_cs:4}),
++        publications:vec![],ledger:crate::work_clock::Ledger::with_origin(0),stats:Default::default(),evaluations:Default::default()};
++    init(Mode::Off).unwrap();begin_search();finish_search(&outcome);let r=snapshot();assert!(r.valid());
++    assert_eq!((r.outcome.unwrap().n,r.outcome.unwrap().r,r.outcome.unwrap().completed_mask),(12,19,2));
++    assert_eq!(r.counts,Counts::default());assert!(r.to_json().contains("test\\\"stop"));
++    finish_search(&outcome);assert!(!snapshot().valid());init(Mode::Off).unwrap();
++}
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -713,0 +714,11 @@
++        self.visit_ordinary_main_observed::<ALLOW_IIO>(node, history, request, previous, None)
++    }
++
++    fn visit_ordinary_main_observed<const ALLOW_IIO: bool>(
++        &mut self, node: &mut Node, history: &mut SearchHistory, request: Request,
++        previous: Predecessor<'_>, mut activation: Option<crate::main_child_map_lead::Activation>,
++    ) -> Result<i32, Stopped> {
++        use crate::main_child_map_lead::{self as lead, BeforeMap, Demand};
++        // The closure retains every native early return. No observer borrow is
++        // held by it; the owned ticket is always settled after this exact body.
++        let returned=(|| {
+@@ -716 +727,4 @@
+-        if policy::quiescence_handoff(request.depth, p, self.config.maximum_depth) {
++        let ordinary=!policy::quiescence_handoff(request.depth, p, self.config.maximum_depth);
++        lead::entered(&mut activation,p,ordinary);
++        if !ordinary {
++            lead::before_map(&mut activation,BeforeMap::DirectQ);
+@@ -735 +749,4 @@
+-        self.charge_node(history)?;
++        if let Err(stop)=self.charge_node(history) {
++            lead::before_map(&mut activation,BeforeMap::Charge);
++            return Err(stop);
++        }
+@@ -744,0 +762 @@
++            lead::before_map(&mut activation,BeforeMap::Draw);
+@@ -763,0 +782 @@
++            lead::before_map(&mut activation,BeforeMap::Tt);
+@@ -795 +814 @@
+-                let map = self.evaluator.ensure_influence_for_search(&position, &mut scratch, coherent_geometry);
++                let map = self.evaluator.ensure_influence_for_main(&position, &mut scratch, coherent_geometry, activation.as_mut(), Demand::Fast);
+@@ -808 +827 @@
+-        let map = self.evaluator.ensure_influence_for_search(&position, &mut scratch, coherent_geometry);
++        let map = self.evaluator.ensure_influence_for_main(&position, &mut scratch, coherent_geometry, activation.as_mut(), Demand::Normal);
+@@ -1024,0 +1044 @@
++                lead::frontier_skip();
+@@ -1029,0 +1050,2 @@
++                let ordinary_bound=!policy::quiescence_handoff(depth,p+1,self.config.maximum_depth);
++                let mut child_activation=lead::begin_main(p+1,ordinary_bound,self.geometry_permission());
+@@ -1030,0 +1053 @@
++                lead::child_built(&mut child_activation);
+@@ -1060 +1083,2 @@
+-                let returned = self.visit_ordinary_impl::<ALLOW_IIO>(&mut child, history, child_request, predecessor);
++                let returned = self.visit_ordinary_main_observed::<ALLOW_IIO>(
++                    &mut child, history, child_request, predecessor, child_activation);
+@@ -1066,0 +1091 @@
++                        lead::retry();
+@@ -1127,0 +1153,3 @@
++        })();
++        lead::complete(activation,&returned);
++        returned
+@@ -1235,0 +1264,4 @@
++
++#[cfg(test)]
++#[path = "ordinary/main_child_map_lead_tests.rs"]
++mod main_child_map_lead_tests;
+--- /dev/null
++++ b/src/ordinary/main_child_map_lead_tests.rs
+@@ -0,0 +1,88 @@
++//! Actual native-body witnesses; no expected fixture values or timing thresholds.
++use super::*;
++use crate::main_child_map_lead::{self as lead,Mode};
++const START:&str="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++
++#[derive(Clone,Copy)]
++enum Path {Q,Charge,Draw,Tt}
++fn actual_return(path:Path) -> (Result<i32,Stopped>,lead::Report,EvalStats) {
++    let fen=if matches!(path,Path::Draw) {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 100 1"}else{START};
++    let position=Position::from_fen(fen).unwrap();let mut search=Search::<true>::new(&position);
++    search.config.tts_bytes=65536;search.ensure_table().unwrap();search.bind_geometry_permission(&position);
++    let (root,map)=search.prepare_root_with_influence(position);
++    let mut legal=MoveList::new();movegen::generate_legal(&position,&mut legal);
++    let movement=*legal.as_slice().iter().find(|m|m.to_string()=="b1c3").unwrap();
++    let mut history=SearchHistory::new(&position);
++    search.begin_owned_sequence(Limits{nodes:if matches!(path,Path::Charge) {Some(0)}else{None}});
++    lead::init(Mode::Timed).unwrap();lead::begin_search();
++    let ordinary=!matches!(path,Path::Q);
++    let mut ticket=lead::begin_main(1,ordinary,true);
++    let mut child=root.child(&search.evaluator.root,movement);lead::child_built(&mut ticket);
++    history.push(&child.position,Some(movement));
++    // Native TT probing returns a score only at a window cutoff, even for an
++    // exact stored record. Keep the store window broad; make only this TT
++    // fixture request upper=123 so its preloaded score123 returns before MAIN.
++    let request=Request{ply:1,depth:if ordinary{1}else{0},lower:-10000,
++        upper:if matches!(path,Path::Tt){123}else{10000},
++        previous_extension:0,iteration:2,checked:None};
++    if matches!(path,Path::Tt) {
++        let table=search.remembered.as_mut().unwrap();
++        table.store(Store{query:Query{group:table.group_for(&child.position),identity:child.position.secondary,
++            ply:1,target:2,lower:-10000,upper:10000},score:123,move_hint:None,quiet_mate_checked:false,mark_depth:true});
++    }
++    let result=search.visit_ordinary_main_observed::<true>(&mut child,&mut history,request,
++        Predecessor{position:&position,influence:&map,checked:false,movement:Some(movement)},ticket);
++    assert_eq!(history.search_ply(),1);history.pop();assert_eq!(history.search_ply(),0);
++    let report=lead::snapshot();let evaluations=search.evaluator.stats;
++    assert_eq!(report.errors,0);assert_eq!(report.in_flight,0);assert_eq!(report.counts.settled,1);
++    lead::init(Mode::Off).unwrap();(result,report,evaluations)
++}
++
++#[test]
++fn main_child_map_lead_actual_q_charge_draw_and_tt_returns() {
++    let (q,qr,qe)=actual_return(Path::Q);assert!(q.is_ok());
++    assert_eq!((qr.counts.direct_q,qr.counts.q_ok,qr.counts.ordinary_bound),(1,1,0));
++    assert!(qe.full>0,"actual Q computes its own map/FULL without resolving a MAIN demand");
++    assert_eq!(qr.counts.fast_demand+qr.counts.normal_demand,0);
++    let (charge,cr,_)=actual_return(Path::Charge);assert_eq!(charge,Err(Stopped::NodeLimit(0)));
++    assert_eq!((cr.counts.charge_stop,cr.counts.charge_stops[0]),(1,1));
++    let (draw,dr,_)=actual_return(Path::Draw);assert_eq!(draw,Ok(0));assert_eq!(dr.counts.draw,1);
++    let (tt,tr,_)=actual_return(Path::Tt);assert_eq!(tt,Ok(123));assert_eq!(tr.counts.tt,1);
++    for r in [cr,dr,tr] {assert_eq!((r.counts.policy_requests,r.counts.policy_discards,r.counts.policy_results),
++        if cfg!(feature="child-preparation") {(0,0,0)}else{(1,1,0)});}
++}
++
++fn fixed(mode:Mode,fen:&str)->(Outcome,Search<true>,lead::Report) {
++    let position=Position::from_fen(fen).unwrap();let mut search=Search::<true>::new(&position);
++    search.config.tts_bytes=65536;let mut history=SearchHistory::new(&position);
++    lead::init(mode).unwrap();lead::begin_search();
++    let out=search.run_iterations(position,&mut history,3,Limits::default()).unwrap();
++    let report=lead::snapshot();assert_eq!(history.search_ply(),0);assert_eq!(report.errors,0);assert_eq!(report.in_flight,0);
++    lead::init(Mode::Off).unwrap();(out,search,report)
++}
++#[test]
++fn main_child_map_lead_off_counters_timed_keep_search_effects_exact() {
++    for fen in [START,"r3k3/8/8/8/2n5/8/8/RN2K3 w - - 0 1"] {
++        let (expected,base,off)=fixed(Mode::Off,fen);assert_eq!(off.counts,lead::Counts::default());
++        for mode in [Mode::Counters,Mode::Timed] {
++            let (actual,search,r)=fixed(mode,fen);
++            assert_eq!((&actual.initial_candidates,actual.score,&actual.pv,actual.work,actual.stats,actual.evaluations),
++                (&expected.initial_candidates,expected.score,&expected.pv,expected.work,expected.stats,expected.evaluations));
++            for (a,b) in actual.iterations.iter().zip(&expected.iterations) {
++                assert_eq!((&a.candidates,&a.steps,a.score,&a.pv,a.work),(&b.candidates,&b.steps,b.score,&b.pv,b.work));
++            }
++            assert_eq!(search.learning.history,base.learning.history);assert_eq!(search.learning.killers,base.learning.killers);
++            assert_eq!(search.learning.total,base.learning.total);
++            for (a,b) in search.candidates.iter().zip(base.candidates.iter()) {assert_eq!(a.as_slice(),b.as_slice());}
++            assert_eq!(search.extension_flags,base.extension_flags);
++            let c=r.counts;assert!(c.first_attempts>0);
++            assert_eq!(c.first_attempts,c.settled);assert_eq!(c.first_attempts,c.ordinary_bound+c.direct_q);
++            assert_eq!(c.ordinary_bound,c.charge_stop+c.draw+c.tt+c.fast_demand+c.normal_demand);
++            assert_eq!(c.direct_q,c.q_ok+c.q_error);
++            assert_eq!(c.policy_requests,c.policy_results+c.policy_discards);
++            assert_eq!(c.selected,if mode==Mode::Timed {c.ordinary_bound/lead::STRIDE}else{0});
++            assert_eq!(c.selected,c.selected_no_map+c.selected_demanded);
++            assert_eq!(c.selected_demanded,r.samples.paired+c.selected_rejected);
++        }
++    }
++}
+--- a/src/timed.rs
++++ b/src/timed.rs
+@@ -512,0 +513 @@
++        crate::main_child_map_lead::begin_search();
+@@ -555 +556 @@
+-        Ok(Outcome {
++        let outcome=Outcome {
+@@ -566 +567,3 @@
+-        })
++        };
++        crate::main_child_map_lead::finish_search(&outcome);
++        Ok(outcome)

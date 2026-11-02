@@ -1,0 +1,960 @@
+--- /dev/null
++++ b/src/bin/rook2-priority-probe.rs
+@@ -0,0 +1,352 @@
++//! Standalone ordering kernel probe. No Search execution or fixture answer use.
++//! Contexts are repeated, shared and warm; learning/hints are synthetic. Each wrapper
++//! resets the used move slice and split2 publishes/retires a fresh descriptor.
++
++#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
++compile_error!("This isolated probe requires Linux x86-64.");
++
++use rook2::evaluation::RootContext;
++use rook2::influence::Influence;
++use rook2::movegen::{self, MoveList};
++use rook2::ordinary_policy::Learning;
++use rook2::priority_probe::{self, Case, Placement, ProbeScratch, Receipt};
++use rook2::session::{Action, Session};
++use rook2::tactical::OrderingScratch;
++use rook2::types::Color;
++use std::collections::HashSet;
++use std::fmt::Write as FmtWrite;
++use std::hint::black_box;
++use std::io::{self, Read};
++
++const WARMUP: usize = 10_000;
++const MEASURE: usize = 200_000;
++const FIXTURE_CASES: usize = 54;
++const INPUT_CAP: u64 = 4 * 1024 * 1024;
++const MONOTONIC: i32 = 1;
++const PROCESS_CPU: i32 = 2;
++const DIGEST_SEED: u64 = 0xcbf29ce484222325;
++const DIGEST_MULTIPLIER: u64 = 0x100000001b3;
++
++#[repr(C)]
++struct Timespec { seconds: i64, nanoseconds: i64 }
++extern "C" {
++    fn clock_gettime(clock: i32, result: *mut Timespec) -> i32;
++    fn sched_setaffinity(pid: i32, bytes: usize, mask: *const u64) -> i32;
++    fn sched_getaffinity(pid: i32, bytes: usize, mask: *mut u64) -> i32;
++    fn sched_getcpu() -> i32;
++    fn getpid() -> i32;
++    fn gettid() -> i32;
++}
++
++#[derive(Clone, Copy)]
++enum Mode { Native, Refactored, Idle, Split }
++impl Mode {
++    fn parse(value: &str) -> Result<Self, String> {
++        match value {
++            "native1" => Ok(Self::Native), "refactored1" => Ok(Self::Refactored),
++            "idle2" => Ok(Self::Idle), "split2" => Ok(Self::Split),
++            _ => Err("mode must be native1/refactored1/idle2/split2".into()),
++        }
++    }
++    fn name(self) -> &'static str {
++        match self { Self::Native => "native1", Self::Refactored => "refactored1",
++                     Self::Idle => "idle2", Self::Split => "split2" }
++    }
++}
++
++fn arguments() -> Result<Mode, String> {
++    let mut args = std::env::args().skip(1);
++    let (mut mode, mut warmup, mut measured) = (None, false, false);
++    while let Some(option) = args.next() {
++        let value = args.next().ok_or_else(|| format!("missing value for {option}"))?;
++        match option.as_str() {
++            "--mode" if mode.is_none() => mode = Some(Mode::parse(&value)?),
++            "--warmup" if !warmup && value == WARMUP.to_string() => warmup = true,
++            "--measure" if !measured && value == MEASURE.to_string() => measured = true,
++            _ => return Err("unknown/duplicate option or changed fixed iteration count".into()),
++        }
++    }
++    mode.ok_or_else(|| "required: --mode MODE [--warmup 10000 --measure 200000]".into())
++}
++
++fn clock_ns(clock: i32) -> Result<u64, String> {
++    let mut result = Timespec { seconds: 0, nanoseconds: 0 };
++    // SAFETY: Linux x86-64 timespec has these two aligned 64-bit fields.
++    if unsafe { clock_gettime(clock, &mut result) } != 0 {
++        return Err(format!("clock_gettime: {}", io::Error::last_os_error()));
++    }
++    if result.seconds < 0 || !(0..1_000_000_000).contains(&result.nanoseconds) {
++        return Err("invalid clock result".into());
++    }
++    (result.seconds as u64).checked_mul(1_000_000_000)
++        .and_then(|seconds| seconds.checked_add(result.nanoseconds as u64))
++        .ok_or_else(|| "clock overflow".into())
++}
++
++struct OwnerPlacement { pid: i32, tid: i32, cpu: i32, affinity: Vec<usize> }
++fn owner_placement() -> Result<OwnerPlacement, String> {
++    let mut mask = [0_u64; 16];
++    // SAFETY: writable aligned 1024-bit Linux CPU mask with its actual size.
++    if unsafe { sched_getaffinity(0, std::mem::size_of_val(&mask), mask.as_mut_ptr()) } != 0 {
++        return Err(format!("owner getaffinity: {}", io::Error::last_os_error()));
++    }
++    let affinity = (0..1024).filter(|&cpu| mask[cpu / 64] & (1_u64 << (cpu % 64)) != 0).collect();
++    // SAFETY: no pointer arguments or additional preconditions.
++    let result = unsafe { OwnerPlacement { pid: getpid(), tid: gettid(), cpu: sched_getcpu(), affinity } };
++    if result.pid != result.tid || result.cpu != 14 || result.affinity != [14] {
++        return Err("owner is not main TID on singleton CPU14".into());
++    }
++    Ok(result)
++}
++fn pin_owner() -> Result<OwnerPlacement, String> {
++    let mut mask = [0_u64; 16]; mask[0] = 1 << 14;
++    // SAFETY: read-only aligned Linux CPU mask; pid0 selects this thread only.
++    if unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) } != 0 {
++        return Err(format!("owner setaffinity: {}", io::Error::last_os_error()));
++    }
++    owner_placement()
++}
++fn check_helper(placement: &Placement, owner_tid: i32) -> Result<(), String> {
++    if placement.tid == owner_tid || placement.tid <= 0 || placement.cpu != 6
++        || placement.affinity_count != 1 || placement.affinity_cpus != [6]
++    { return Err("helper placement/identity differs from singleton CPU6".into()); }
++    Ok(())
++}
++
++struct Metadata { average_depth: i32, own: [u16; 5], opponent: [u16; 5], history_moves: usize }
++fn materialize(line: &str) -> Result<(Case, Metadata), String> {
++    if !line.is_ascii() { return Err("fixture lines must be ASCII".into()); }
++    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
++    if fields.len() < 12 { return Err("fixture needs id, avd and ten material percentages".into()); }
++    let id = fields[0].to_owned();
++    let average_depth: i32 = fields[1].parse().map_err(|_| format!("{id}: invalid avd"))?;
++    if !(-100..=100).contains(&average_depth) { return Err(format!("{id}: avd outside native domain")); }
++    let mut percentages = [0_u16; 10];
++    for (target, text) in percentages.iter_mut().zip(&fields[2..12]) {
++        *target = text.parse().map_err(|_| format!("{id}: invalid material percentage"))?;
++        if *target > 1000 { return Err(format!("{id}: material percentage outside native domain")); }
++    }
++    let own: [u16; 5] = percentages[..5].try_into().unwrap();
++    let opponent: [u16; 5] = percentages[5..].try_into().unwrap();
++    let mut session = Session::<false>::default();
++    if !matches!(session.idle("force").map_err(|e| format!("{id}: force: {e:?}"))?, Action::Reply(_)) {
++        return Err(format!("{id}: force did not stay idle"));
++    }
++    for movement in &fields[12..] {
++        let before = session.game_ply();
++        let action = session.idle(movement).map_err(|e| format!("{id}: move {movement}: {e:?}"))?;
++        if !matches!(action, Action::Reply(_)) || session.game_ply() != before + 1 {
++            return Err(format!("{id}: coordinate history was not accepted: {movement}"));
++        }
++    }
++    let position = session.position();
++    position.validate().map_err(|e| format!("{id}: root validation: {e}"))?;
++    let bound = if position.side == Color::White { [own, opponent] } else { [opponent, own] };
++    let root = RootContext::new(&position, bound, average_depth);
++    let influence = Influence::build(&position);
++    let mut moves = MoveList::new(); movegen::generate_legal(&position, &mut moves);
++    let mut learning = Learning::default();
++    // Deliberately synthetic: native quiet-move records at current ply3 and
++    // earlier ply1 exercise both killer rows plus nonzero history.
++    for round in 0..3 {
++        for (index, &movement) in moves.as_slice().iter().enumerate() {
++            if (index + round) % 4 != 0 {
++                learning.record(&position, if round % 2 == 0 { 3 } else { 1 },
++                    ((index + round) % 5) as i32, Some(movement));
++            }
++        }
++    }
++    Ok((Case { id, position, root, influence, learning, ply: 3, hint: None, moves },
++        Metadata { average_depth, own, opponent, history_moves: fields.len() - 12 }))
++}
++
++fn corpus(input: &str) -> Result<(Vec<Case>, Vec<Metadata>), String> {
++    let lines: Vec<&str> = input.lines().filter(|line| !line.trim().is_empty()).collect();
++    if lines.len() != FIXTURE_CASES { return Err("fixture must contain exactly54 nonempty root lines".into()); }
++    let mut ids = HashSet::new();
++    let (mut cases, mut metadata) = (Vec::new(), Vec::new());
++    for line in lines {
++        let (mut case, description) = materialize(line)?;
++        if !ids.insert(case.id.clone()) { return Err(format!("duplicate root ID {}", case.id)); }
++        if case.moves.len >= 32 {
++            // Alternate selected roots between no hint and a deterministic legal
++            // move. This is synthetic, never reconstructed TT/search state.
++            let index = cases.len();
++            case.hint = if index % 2 == 0 { None }
++                        else { Some(case.moves.moves[(index * 7 + 3) % case.moves.len]) };
++            cases.push(case); metadata.push(description);
++        }
++    }
++    if cases.is_empty() { return Err("no actual profiling root has at least32 legal moves".into()); }
++    Ok((cases, metadata))
++}
++
++fn fold(mut digest: u64, case_index: usize, list: &MoveList) -> u64 {
++    digest = digest.rotate_left(7) ^ case_index as u64;
++    digest = digest.wrapping_mul(DIGEST_MULTIPLIER) ^ list.len as u64;
++    for movement in black_box(list.as_slice()) {
++        digest = (digest.rotate_left(5) ^ u64::from(movement.0)).wrapping_mul(DIGEST_MULTIPLIER);
++    }
++    digest
++}
++fn expected_digest(expected: &[MoveList], count: usize) -> u64 {
++    let mut digest = DIGEST_SEED;
++    for iteration in 0..count {
++        let index = iteration % expected.len();
++        digest = fold(digest, index, &expected[index]);
++    }
++    digest
++}
++
++struct Phase { wall_ns: u64, cpu_ns: u64, digest: u64 }
++struct Measurements { warmup: Phase, measured: Phase }
++fn phase(
++    cases: &[Case], count: usize, list: &mut MoveList,
++    order: &mut impl FnMut(&Case, &mut MoveList) -> Result<(), String>,
++) -> Result<Phase, String> {
++    let cpu_start = clock_ns(PROCESS_CPU)?;
++    let wall_start = clock_ns(MONOTONIC)?;
++    let mut digest = DIGEST_SEED;
++    // Each phase starts at selected-case index0; no per-order heap allocation.
++    for iteration in 0..count {
++        let index = iteration % cases.len();
++        order(black_box(&cases[index]), list)?;
++        digest = fold(digest, index, black_box(&*list));
++    }
++    let wall_end = clock_ns(MONOTONIC)?;
++    let cpu_end = clock_ns(PROCESS_CPU)?;
++    Ok(Phase { wall_ns: wall_end.checked_sub(wall_start).ok_or("wall clock reversed")?,
++        cpu_ns: cpu_end.checked_sub(cpu_start).ok_or("CPU clock reversed")?, digest: black_box(digest) })
++}
++fn exercise(
++    cases: &[Case], expected: &[MoveList], expected_warmup: u64, expected_measured: u64,
++    mut order: impl FnMut(&Case, &mut MoveList) -> Result<(), String>,
++) -> Result<Measurements, String> {
++    let mut list = MoveList::new();
++    for (case, native) in cases.iter().zip(expected) {
++        order(case, &mut list)?;
++        if list.as_slice() != native.as_slice() { return Err(format!("{}: exact native order mismatch", case.id)); }
++    }
++    let warmup = phase(cases, WARMUP, &mut list, &mut order)?;
++    if warmup.digest != expected_warmup { return Err("warmup output digest mismatch".into()); }
++    let measured = phase(cases, MEASURE, &mut list, &mut order)?;
++    if measured.digest != expected_measured { return Err("measured output digest mismatch".into()); }
++    Ok(Measurements { warmup, measured })
++}
++
++fn json_string(text: &str) -> String {
++    let mut result = String::from("\"");
++    for character in text.chars() {
++        match character {
++            '"' => result.push_str("\\\""), '\\' => result.push_str("\\\\"),
++            c if c < ' ' => write!(result, "\\u{:04x}", c as u32).unwrap(),
++            c => result.push(c),
++        }
++    }
++    result.push('"'); result
++}
++
++fn run() -> Result<(), String> {
++    let mode = arguments()?;
++    let owner = pin_owner()?;
++    let mut input = String::new();
++    io::stdin().lock().take(INPUT_CAP + 1).read_to_string(&mut input).map_err(|e| format!("stdin: {e}"))?;
++    if input.len() as u64 > INPUT_CAP { return Err("fixture input exceeds4MiB".into()); }
++    let (cases, metadata) = corpus(&input)?;
++    let mut native = OrderingScratch::new();
++    let mut expected = Vec::with_capacity(cases.len());
++    for case in &cases {
++        let mut list = MoveList::new();
++        priority_probe::native_order(case, &mut list, &mut native)?;
++        expected.push(list);
++    }
++    // Native results are cold validation references only. Every timed order
++    // executes the selected algorithm and consumes its actual resulting list.
++    let expected_warmup = expected_digest(&expected, WARMUP);
++    let expected_measured = expected_digest(&expected, MEASURE);
++    let (measurements, receipt): (Measurements, Option<Receipt>) = match mode {
++        Mode::Native => (exercise(&cases, &expected, expected_warmup, expected_measured,
++            |case, list| priority_probe::native_order(case, list, &mut native))?, None),
++        Mode::Refactored => {
++            let mut scratch = ProbeScratch::new();
++            (exercise(&cases, &expected, expected_warmup, expected_measured,
++                |case, list| priority_probe::refactored_order(case, list, &mut scratch))?, None)
++        }
++        Mode::Idle | Mode::Split => {
++            let (measurements, receipt) = priority_probe::with_worker(|handle| {
++                check_helper(&handle.placement(), owner.tid)?;
++                let mut scratch = ProbeScratch::new();
++                match mode {
++                    Mode::Idle => exercise(&cases, &expected, expected_warmup, expected_measured,
++                        |case, list| priority_probe::refactored_order(case, list, &mut scratch)),
++                    Mode::Split => exercise(&cases, &expected, expected_warmup, expected_measured,
++                        |case, list| priority_probe::split_order(handle, case, list, &mut scratch)),
++                    _ => unreachable!(),
++                }
++            })?;
++            let jobs = if matches!(mode, Mode::Split) { (cases.len() + WARMUP + MEASURE) as u64 } else { 0 };
++            check_helper(&receipt.helper, owner.tid)?;
++            if receipt.submitted != jobs || receipt.completed != jobs || receipt.retired != jobs
++                || !receipt.closed || !receipt.joined || receipt.errors != 0
++            { return Err("worker terminal counts/retirement/join mismatch".into()); }
++            (measurements, Some(receipt))
++        }
++    };
++    let owner_after = owner_placement()?;
++    if owner_after.pid != owner.pid || owner_after.tid != owner.tid { return Err("owner identity changed".into()); }
++    let mut selected = String::from("[");
++    for (index, (case, description)) in cases.iter().zip(&metadata).enumerate() {
++        if index != 0 { selected.push(','); }
++        write!(selected,
++            "{{\"id\":{},\"inventorySize\":{},\"hintPresent\":{},\"side\":{},\"primary\":{},\"secondary\":{},\"historyMoves\":{},\"avd\":{},\"own\":{:?},\"opponent\":{:?},\"validationOrders\":1,\"warmupOrders\":{},\"measuredOrders\":{}}}",
++            json_string(&case.id), case.moves.len, case.hint.is_some(), json_string(if case.position.side == Color::White { "white" } else { "black" }),
++            case.position.primary, case.position.secondary, description.history_moves, description.average_depth,
++            description.own, description.opponent, WARMUP / cases.len() + usize::from(index < WARMUP % cases.len()),
++            MEASURE / cases.len() + usize::from(index < MEASURE % cases.len())).unwrap();
++    }
++    selected.push(']');
++    let (helper, worker) = if let Some(receipt) = &receipt {
++        (format!("{{\"tid\":{},\"cpu\":{},\"affinityCount\":{},\"affinityCpus\":{:?}}}",
++            receipt.helper.tid, receipt.helper.cpu, receipt.helper.affinity_count, receipt.helper.affinity_cpus),
++         format!("{{\"submitted\":{},\"completed\":{},\"retired\":{},\"closed\":{},\"joined\":{},\"errors\":{}}}",
++            receipt.submitted, receipt.completed, receipt.retired, receipt.closed, receipt.joined, receipt.errors))
++    } else { ("null".into(), "null".into()) };
++    println!(concat!("{{\"schema\":\"rook2-priority-probe-v1\",\"mode\":{},\"fixtureCases\":54,",
++        "\"cohortSize\":{},\"selectedCases\":{},\"validationOrders\":{},\"warmupOrders\":10000,\"measuredOrders\":200000,",
++        "\"expectedWarmupDigest\":\"{:016x}\",\"expectedDigest\":\"{:016x}\",\"warmupDigest\":\"{:016x}\",\"measuredDigest\":\"{:016x}\",",
++        "\"wallNs\":{},\"processCpuNs\":{},\"warmupWallNs\":{},\"warmupProcessCpuNs\":{},",
++        "\"configuredThreads\":{},\"ownerPlacement\":{{\"pid\":{},\"tid\":{},\"cpu\":14,\"affinityCpus\":[14]}},",
++        "\"helperPlacement\":{},\"workerReceipt\":{},",
++        "\"scope\":\"Kernel only; repeated warm root/map/material contexts and synthetic learning/hints, no Search execution or mid-search state. split2 includes fresh per-call moves descriptor publication and retirement, but not real Search borrowing, color-helper contention, Host or stopping.\",",
++        "\"timingBoundaries\":\"Process CPU brackets monotonic wall. Timed loops include used-slice reset, scheduling and order-sensitive digest. Setup, exact validation, startup and joined shutdown excluded. No overhead subtraction.\"}}"),
++        json_string(mode.name()), cases.len(), selected, cases.len(), expected_warmup, expected_measured,
++        measurements.warmup.digest, measurements.measured.digest, measurements.measured.wall_ns,
++        measurements.measured.cpu_ns, measurements.warmup.wall_ns, measurements.warmup.cpu_ns,
++        if receipt.is_some() { 2 } else { 1 }, owner.pid, owner.tid, helper, worker);
++    Ok(())
++}
++
++fn main() {
++    if let Err(error) = run() { eprintln!("PRIORITY_PROBE_ERROR {error}"); std::process::exit(1); }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn priority_probe_fixture_material_follows_actual_root_side_and_coordinate_history() {
++        let settings = "0 111 112 113 114 115 211 212 213 214 215";
++        for (history, side) in [("", Color::White), (" e2e4", Color::Black)] {
++            let (case, description) = materialize(&format!("root {settings}{history}")).unwrap();
++            assert_eq!(case.position.side, side);
++            let binding = if side == Color::White { [description.own, description.opponent] }
++                          else { [description.opponent, description.own] };
++            let expected = RootContext::new(&case.position, binding, 0);
++            assert_eq!(case.root.values, expected.values);
++            assert_eq!(case.root.squares, expected.squares);
++            assert_eq!(description.history_moves, usize::from(side == Color::Black));
++        }
++        assert!(materialize(&format!("bad {settings} zzzz")).is_err());
++    }
++}
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -59,0 +60,3 @@
++
++#[cfg(not(feature = "branch-transactions"))]
++pub mod priority_probe;
+--- /dev/null
++++ b/src/priority_probe.rs
+@@ -0,0 +1,596 @@
++//! Standalone priority kernel probe, not Search/color-worker integration.
++//! Each job publishes a FRESH descriptor borrowing this call's Case/move slice.
++//! No lease or submit/wait pair escapes: with_suffix drains matching completion
++//! or joins the real reader before returning or propagating an owner panic.
++//! The stable synthetic corpus does not reconstruct mid-search learning.
++
++use crate::evaluation::RootContext;
++use crate::influence::Influence;
++use crate::movegen::{MoveList, MOVE_CAPACITY};
++use crate::ordinary_policy::{self, Learning};
++use crate::position::Position;
++use crate::tactical::{self, OrderingScratch};
++use crate::types::Move;
++use std::cell::UnsafeCell;
++use std::hint::spin_loop;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::Mutex;
++use std::thread::ScopedJoinHandle;
++
++pub struct Case {
++    pub id: String,
++    pub position: Position,
++    pub root: RootContext,
++    pub influence: Influence,
++    pub learning: Learning,
++    pub ply: usize,
++    pub hint: Option<Move>,
++    pub moves: MoveList,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Placement {
++    pub tid: i32,
++    pub cpu: i32,
++    pub affinity_count: usize,
++    pub affinity_cpus: [usize; 1],
++}
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Receipt {
++    pub submitted: u64,
++    pub completed: u64,
++    pub retired: u64,
++    pub joined: bool,
++    pub closed: bool,
++    /// Sticky: input1, helper2, epoch/counter4, owner-panic8, output16.
++    pub errors: u64,
++    pub helper: Placement,
++}
++pub type Summary = Receipt;
++
++#[derive(Clone, Copy)]
++struct Descriptor {
++    epoch: u64,
++    case: *const Case,
++    moves: *const Move,
++    len: usize,
++    split: usize,
++}
++impl Descriptor {
++    const EMPTY: Self = Self { epoch: 0, case: std::ptr::null(), moves: std::ptr::null(), len: 0, split: 0 };
++}
++struct Output { epoch: u64, len: usize, keys: [u32; MOVE_CAPACITY] }
++#[repr(C, align(64))]
++struct Epoch { value: AtomicU64 }
++struct Cells {
++    job: UnsafeCell<Descriptor>,
++    output: UnsafeCell<Output>,
++    placement: UnsafeCell<Placement>,
++}
++// SAFETY: One exclusive Handle writes job only with no flight/output borrow.
++// Request Release -> helper Acquire publishes that freshly initialized job.
++// The helper borrows Case and moves only inside compute_job, writes only its
++// initialized output, and ends ALL those references before done Release.
++// Matching done Acquire lets the owner read output; its read/consume ends
++// before the next request Release, ordering the helper's next overwrite.
++// with_suffix cannot return/unwind with unretired inputs: on failed/terminal
++// paths it joins the actual reader, never treats a failure bit as retirement.
++// Startup placement has one write before ready Release and reads after Acquire.
++// No whole Cells/Shared mutable reference exists while the helper can access it.
++// Case:Sync is compiler-checked in the non-transaction worker entry. The feature
++// containing Rc<RefCell> Learning is explicitly excluded, not unsafely blessed.
++unsafe impl Sync for Cells {}
++
++struct Shared {
++    request: Epoch,
++    done: Epoch,
++    stop: AtomicBool,
++    ready: AtomicBool,
++    failed: AtomicBool,
++    exited: AtomicBool,
++    error: Mutex<Option<String>>,
++    cells: Cells,
++    #[cfg(test)]
++    hooks: Hooks,
++}
++impl Shared {
++    fn new() -> Self {
++        Self {
++            request: Epoch { value: AtomicU64::new(0) },
++            done: Epoch { value: AtomicU64::new(0) },
++            stop: AtomicBool::new(false), ready: AtomicBool::new(false),
++            failed: AtomicBool::new(false), exited: AtomicBool::new(false),
++            error: Mutex::new(None), cells: Cells {
++                job: UnsafeCell::new(Descriptor::EMPTY),
++                output: UnsafeCell::new(Output { epoch: 0, len: 0, keys: [0; MOVE_CAPACITY] }),
++                placement: UnsafeCell::new(Placement::default()),
++            },
++            #[cfg(test)] hooks: Hooks::default(),
++        }
++    }
++    fn fail(&self, message: String) {
++        let mut error = self.error.lock().unwrap_or_else(|p|p.into_inner());
++        if error.is_none() { *error = Some(message); }
++        drop(error);
++        self.failed.store(true, Ordering::Release);
++    }
++    fn failure(&self) -> String {
++        self.error.lock().unwrap_or_else(|p|p.into_inner()).clone()
++            .unwrap_or_else(||"priority reader exited without matching completion".into())
++    }
++}
++
++/// Scoped thread handle is private. No independently forgettable job escapes.
++pub struct Handle<'scope> {
++    shared: &'scope Shared,
++    thread: Option<ScopedJoinHandle<'scope, ()>>,
++    next_epoch: u64,
++    flight: Option<(u64, usize)>,
++    receipt: Receipt,
++    _owner: std::marker::PhantomData<*mut ()>,
++}
++impl Handle<'_> {
++    pub fn placement(&self) -> Placement { self.receipt.helper }
++    pub fn snapshot(&self) -> Receipt { self.receipt }
++
++    fn join_reader(&mut self) -> Result<(), String> {
++        self.shared.stop.store(true, Ordering::Release);
++        if let Some(thread) = self.thread.take() {
++            if thread.join().is_err() {
++                self.receipt.joined = true;
++                self.receipt.errors |= 2;
++                return Err("priority reader had an uncaught panic".into());
++            }
++        }
++        self.receipt.joined = true;
++        if self.shared.failed.load(Ordering::Acquire) {
++            self.receipt.errors |= 2;
++            Err(self.shared.failure())
++        } else { Ok(()) }
++    }
++    fn stopped_or_finished(&self) -> bool {
++        self.shared.failed.load(Ordering::Acquire)
++            || self.shared.exited.load(Ordering::Acquire)
++            || self.thread.as_ref().is_none_or(|thread| thread.is_finished())
++    }
++    fn startup(&mut self) -> Result<(), String> {
++        loop {
++            if self.stopped_or_finished() {
++                self.join_reader()?;
++                return Err("priority reader exited during startup".into());
++            }
++            if self.shared.ready.load(Ordering::Acquire) {
++                // SAFETY: ready publishes the one startup write.
++                self.receipt.helper = unsafe { *self.shared.cells.placement.get() };
++                return Ok(());
++            }
++            spin_loop();
++        }
++    }
++    fn drain(&mut self, epoch: u64) -> Result<(), String> {
++        loop {
++            if self.stopped_or_finished() {
++                // A terminal flag alone is NOT input retirement. Always join.
++                self.join_reader()?;
++                return Err("priority reader stopped before completing the job".into());
++            }
++            if self.shared.done.value.load(Ordering::Acquire) == epoch {
++                return Ok(());
++            }
++            spin_loop();
++        }
++    }
++    fn retire(&mut self) {
++        if self.flight.take().is_some() {
++            if let Some(value) = self.receipt.retired.checked_add(1) {
++                self.receipt.retired = value;
++            } else { self.receipt.errors |= 4; }
++        }
++    }
++
++    /// Descriptor publication, prefix work, suffix completion and output consume
++    /// are all inside this operation. HRTB prevents T borrowing the key slice.
++    /// R may carry the owner's scratch borrow from owner into consume.
++    pub fn with_suffix<R,T>(
++        &mut self, case: &Case, moves: &[Move], split: usize,
++        owner: impl FnOnce() -> R,
++        consume: impl for<'a> FnOnce(R, &'a [u32]) -> T,
++    ) -> Result<T,String> {
++        #[cfg(feature="branch-transactions")]
++        {
++            let _=(case,moves,split,owner,consume);
++            self.receipt.errors |= 1;
++            return Err("priority worker excludes branch-transactions Learning".into());
++        }
++        #[cfg(not(feature="branch-transactions"))]
++        {
++            if self.flight.is_some() || self.receipt.closed || self.thread.is_none()
++                || moves.len()>MOVE_CAPACITY || split>moves.len() || case.ply>=65 {
++                self.receipt.errors |= 1;
++                return Err("invalid priority slot state, inventory, split, or ply".into());
++            }
++            if self.stopped_or_finished() { self.join_reader()?; return Err(self.shared.failure()); }
++            let Some(epoch)=self.next_epoch.checked_add(1) else {
++                self.receipt.errors |= 4;return Err("priority epoch exhausted".into());
++            };
++            let Some(submitted)=self.receipt.submitted.checked_add(1) else {
++                self.receipt.errors |= 4;return Err("priority submitted counter exhausted".into());
++            };
++            self.next_epoch=epoch;self.receipt.submitted=submitted;
++            self.flight=Some((epoch,moves.len()-split));
++            // SAFETY: no prior job/output reader remains; these borrows stay
++            // live through drain+consume, including owner/consumer unwinding.
++            unsafe { self.shared.cells.job.get().write(Descriptor {
++                epoch,case,moves:moves.as_ptr(),len:moves.len(),split,
++            }); }
++            self.shared.request.value.store(epoch,Ordering::Release);
++            let own=std::panic::catch_unwind(std::panic::AssertUnwindSafe(owner));
++            let drained=self.drain(epoch);
++            if let Err(error)=drained {
++                // drain has actually joined before these inputs can expire.
++                self.retire();
++                return match own {
++                    Ok(_)=>Err(error),
++                    Err(panic)=>{std::panic::resume_unwind(panic)},
++                };
++            }
++            // SAFETY: matching done retires input reads and publishes output.
++            // This exclusive operation excludes any next request/overwrite.
++            let output=unsafe { &*self.shared.cells.output.get() };
++            if output.epoch!=epoch || output.len!=moves.len()-split {
++                self.receipt.errors |= 16;
++                let cleanup=self.join_reader();self.retire();
++                return match own {
++                    Ok(_)=>Err(cleanup.err().unwrap_or_else(||"priority output epoch/length mismatch".into())),
++                    Err(panic)=>{std::panic::resume_unwind(panic)},
++                };
++            }
++            if let Some(completed)=self.receipt.completed.checked_add(1) {
++                self.receipt.completed=completed;
++            } else {self.receipt.errors |= 4;}
++            let result=match own {
++                Ok(value)=>std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                    consume(value,&output.keys[..output.len])
++                })),
++                Err(panic)=>{
++                    self.receipt.errors |= 8;
++                    // No key reference escaped or remains when retiring.
++                    self.retire();std::panic::resume_unwind(panic)
++                },
++            };
++            // consume's borrow ended normally or during its caught unwind.
++            self.retire();
++            match result {
++                Ok(value)=>Ok(value),
++                Err(panic)=>{self.receipt.errors |= 8;std::panic::resume_unwind(panic)},
++            }
++        }
++    }
++    fn close(&mut self) -> Result<(),String> {
++        // Defensive fallback: a forgotten/failed internal path still joins
++        // before the surrounding scoped thread lifetime can end.
++        let joined=self.join_reader();self.retire();self.receipt.closed=true;
++        joined?;
++        if self.receipt.submitted!=self.receipt.retired || self.receipt.submitted!=self.receipt.completed {
++            self.receipt.errors |= 16;
++        }
++        if self.receipt.errors!=0 {
++            return Err(format!("priority worker closed with invalid receipt: {:?}",self.receipt));
++        }
++        Ok(())
++    }
++}
++impl Drop for Handle<'_> {
++    fn drop(&mut self) {
++        // Never replace an owner panic. The explicit normal close reports errors.
++        let _=self.close();
++    }
++}
++
++/// Startup/pinning and shutdown/join enclose, but are outside, the timed closure.
++/// In idle mode the closure submits nothing; the pinned reader still spins.
++pub fn with_worker<R>(
++    operation: impl FnOnce(&mut Handle<'_>)->Result<R,String>,
++) -> Result<(R,Receipt),String> {
++    #[cfg(feature="branch-transactions")]
++    { let _=operation;return Err("priority worker excludes branch-transactions Learning".into()); }
++    #[cfg(not(feature="branch-transactions"))]
++    {
++        fn require_sync<T:Sync>() {}
++        require_sync::<Case>();
++        let shared=Shared::new();
++        std::thread::scope(|scope| {
++            let thread=scope.spawn(||reader_entry(&shared));
++            let mut handle=Handle {shared:&shared,thread:Some(thread),next_epoch:0,
++                flight:None,receipt:Receipt::default(),_owner:std::marker::PhantomData};
++            let operation=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                handle.startup()?;operation(&mut handle)
++            }));
++            let closed=handle.close();
++            match operation {
++                Ok(value)=>{let value=value?;closed?;Ok((value,handle.receipt))},
++                Err(panic)=>std::panic::resume_unwind(panic),
++            }
++        })
++    }
++}
++
++#[cfg(not(feature="branch-transactions"))]
++fn reader_entry(shared:&Shared) {
++    struct Exit<'a>(&'a Shared);
++    impl Drop for Exit<'_> {
++        fn drop(&mut self) {self.0.exited.store(true,Ordering::Release);}
++    }
++    let _exit=Exit(shared);
++    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||reader(shared)));
++    match result {
++        Ok(Ok(()))=>{},Ok(Err(error))=>shared.fail(error),
++        Err(_)=>shared.fail("priority reader panicked".into()),
++    }
++}
++#[cfg(not(feature="branch-transactions"))]
++fn reader(shared:&Shared)->Result<(),String> {
++    let placement=pin_helper()?;
++    // SAFETY: one startup writer; ready publishes this scalar record.
++    unsafe {shared.cells.placement.get().write(placement);}
++    shared.ready.store(true,Ordering::Release);
++    let mut seen=0;
++    loop {
++        if shared.stop.load(Ordering::Acquire) {return Ok(());}
++        let epoch=shared.request.value.load(Ordering::Acquire);
++        if epoch==seen {spin_loop();continue;}
++        if epoch==0 || epoch<seen {return Err("priority reader observed nonincreasing epoch".into());}
++        // SAFETY: exact request Acquire publishes the descriptor. Owner retains
++        // its fresh borrowed inputs until matching done or this reader is joined.
++        let descriptor=unsafe {*shared.cells.job.get()};
++        if descriptor.epoch!=epoch || descriptor.case.is_null() || descriptor.moves.is_null()
++            || descriptor.len>MOVE_CAPACITY || descriptor.split>descriptor.len {
++            return Err("priority reader descriptor mismatch".into());
++        }
++        {
++            let case=unsafe {&*descriptor.case};
++            let moves=unsafe {std::slice::from_raw_parts(descriptor.moves,descriptor.len)};
++            #[cfg(test)]
++            while shared.hooks.pause.load(Ordering::Acquire) {
++                shared.hooks.entered.store(true,Ordering::Release);
++                if shared.hooks.release.load(Ordering::Acquire) {break;}
++                if shared.stop.load(Ordering::Acquire) {return Ok(());}
++                spin_loop();
++            }
++            // SAFETY: sole output writer; the next request Acquire also orders
++            // the prior owner's output consumption before this overwrite.
++            let output=unsafe {&mut *shared.cells.output.get()};
++            for (index,&movement) in moves[descriptor.split..].iter().enumerate() {
++                output.keys[index]=priority(case,movement);
++                #[cfg(test)]
++                if shared.hooks.panic_next.swap(false,Ordering::AcqRel) {
++                    panic!("controlled priority reader panic with borrowed inputs");
++                }
++            }
++            output.epoch=epoch;output.len=descriptor.len-descriptor.split;
++        } // Every Case/moves/output reference ends before done.
++        seen=epoch;
++        shared.done.value.store(epoch,Ordering::Release);
++    }
++}
++
++#[cfg(target_os="linux")]
++fn pin_helper()->Result<Placement,String> {
++    extern "C" {
++        fn sched_setaffinity(pid:i32,size:usize,mask:*const usize)->i32;
++        fn sched_getaffinity(pid:i32,size:usize,mask:*mut usize)->i32;
++        fn sched_getcpu()->i32;
++        fn gettid()->i32;
++    }
++    let mut wanted=[0usize;1024/usize::BITS as usize];wanted[0]=1<<6;
++    let mut actual=[0usize;1024/usize::BITS as usize];
++    let size=std::mem::size_of_val(&actual);
++    if unsafe {sched_setaffinity(0,size,wanted.as_ptr())}!=0 {
++        return Err(format!("priority helper affinity set failed: {}",std::io::Error::last_os_error()));
++    }
++    if unsafe {sched_getaffinity(0,size,actual.as_mut_ptr())}!=0 {
++        return Err(format!("priority helper affinity query failed: {}",std::io::Error::last_os_error()));
++    }
++    let (tid,cpu)=unsafe {(gettid(),sched_getcpu())};
++    if actual!=wanted || cpu!=6 || tid<=0 {return Err("priority helper actual placement mismatch".into());}
++    Ok(Placement {tid,cpu,affinity_count:1,affinity_cpus:[6]})
++}
++#[cfg(not(target_os="linux"))]
++fn pin_helper()->Result<Placement,String> {Err("priority worker requires Linux affinity".into())}
++
++pub struct ProbeScratch {
++    moves:[Move;MOVE_CAPACITY],priorities:[u32;MOVE_CAPACITY],suffix:[u32;MOVE_CAPACITY],
++}
++impl ProbeScratch {
++    pub const fn new()->Self {
++        Self {moves:[Move::NONE;MOVE_CAPACITY],priorities:[0;MOVE_CAPACITY],suffix:[0;MOVE_CAPACITY]}
++    }
++}
++impl Default for ProbeScratch {fn default()->Self {Self::new()}}
++#[derive(Clone,Copy)]
++struct Partition {low:usize,first:usize}
++fn priority(case:&Case,movement:Move)->u32 {
++    ordinary_policy::priority(&case.position,&case.root,&case.influence,&case.learning,
++        case.ply,case.hint,movement)
++}
++fn prepare(case:&Case,list:&mut MoveList)->Result<usize,String> {
++    if case.moves.len>MOVE_CAPACITY || case.ply>=65 {return Err("invalid priority case length/ply".into());}
++    let len=case.moves.len;
++    // Fresh per-call list, used slice only, identically priced in every mode.
++    list.moves[..len].copy_from_slice(case.moves.as_slice());list.len=len;Ok(len)
++}
++fn append(scratch:&mut ProbeScratch,state:&mut Partition,movement:Move,key:u32) {
++    if key>1 {
++        state.first-=1;scratch.moves[state.first]=movement;scratch.priorities[state.first]=key;
++    } else {scratch.moves[state.low]=movement;state.low+=1;}
++}
++fn prefix(case:&Case,input:&[Move],split:usize,scratch:&mut ProbeScratch)->Partition {
++    let mut state=Partition {low:0,first:MOVE_CAPACITY};
++    for &movement in &input[..split] {append(scratch,&mut state,movement,priority(case,movement));}
++    state
++}
++fn finish(list:&mut MoveList,len:usize,scratch:&mut ProbeScratch,state:Partition) {
++    // Actual native gap6/1 body, not a substitute sort or precomputed answer.
++    tactical::priority_sequence(&mut scratch.moves[state.first..],&mut scratch.priorities[state.first..]);
++    let preferred=MOVE_CAPACITY-state.first;
++    debug_assert_eq!(preferred+state.low,len);
++    list.moves[..preferred].copy_from_slice(&scratch.moves[state.first..]);
++    list.moves[preferred..len].copy_from_slice(&scratch.moves[..state.low]);
++}
++pub fn native_order(case:&Case,list:&mut MoveList,scratch:&mut OrderingScratch)->Result<(),String> {
++    prepare(case,list)?;
++    tactical::order_by(list,scratch,|movement|priority(case,movement));Ok(())
++}
++pub fn refactored_order(case:&Case,list:&mut MoveList,scratch:&mut ProbeScratch)->Result<(),String> {
++    let len=prepare(case,list)?;let split=len/2;
++    let input=&list.moves[..len];let mut state=prefix(case,input,split,scratch);
++    for (index,&movement) in input[split..].iter().enumerate() {scratch.suffix[index]=priority(case,movement);}
++    for (index,&movement) in input[split..].iter().enumerate() {
++        let key=scratch.suffix[index];append(scratch,&mut state,movement,key);
++    }
++    finish(list,len,scratch,state);Ok(())
++}
++pub fn split_order(handle:&mut Handle<'_>,case:&Case,list:&mut MoveList,scratch:&mut ProbeScratch)->Result<(),String> {
++    let len=prepare(case,list)?;let split=len/2;let input=&list.moves[..len];
++    // R transports the unique scratch borrow, so two closures never alias it.
++    let (state,scratch)=handle.with_suffix(case,input,split,
++        move || {let state=prefix(case,input,split,scratch);(state,scratch)},
++        |(mut state,scratch),keys| {
++            for (&movement,&key) in input[split..].iter().zip(keys) {append(scratch,&mut state,movement,key);}
++            (state,scratch)
++        },
++    )?;
++    finish(list,len,scratch,state);Ok(())
++}
++
++#[cfg(test)]
++#[derive(Default)]
++struct Hooks {pause:AtomicBool,entered:AtomicBool,release:AtomicBool,panic_next:AtomicBool}
++#[cfg(all(test,not(feature="branch-transactions")))]
++mod tests {
++    use super::*;
++    fn case()->Case {
++        let position=Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap();
++        let root=RootContext::neutral(&position);let influence=Influence::build(&position);
++        let mut moves=MoveList::new();crate::movegen::generate_legal(&position,&mut moves);
++        let mut learning=Learning::default();
++        for (index,&movement) in moves.as_slice().iter().enumerate() {
++            learning.record(&position,1,(index%7) as i32,Some(movement));
++        }
++        Case {id:"synthetic-control".into(),position,root,influence,learning,ply:1,
++            hint:moves.as_slice().last().copied(),moves}
++    }
++    #[test]
++    fn priority_probe_partition_mixed_ties_boundary_sizes() {
++        for len in [0,1,2,31,32,33,511,512] {
++            let mut expected=MoveList::new();let mut actual=MoveList::new();
++            let mut keys=[0_u32;MOVE_CAPACITY];
++            for index in 0..len {
++                expected.push(Move(index as u16));actual.push(Move(index as u16));
++                keys[index]=match index%7 {0=>0,1=>1,2|3=>7,4=>u32::MAX,_=>2};
++            }
++            tactical::order_by(&mut expected,&mut OrderingScratch::new(),|m|keys[m.0 as usize]);
++            let mut scratch=ProbeScratch::new();let mut state=Partition {low:0,first:MOVE_CAPACITY};
++            let input=actual.moves;
++            for index in 0..len/2 {append(&mut scratch,&mut state,input[index],keys[index]);}
++            for index in len/2..len {append(&mut scratch,&mut state,input[index],keys[index]);}
++            finish(&mut actual,len,&mut scratch,state);
++            assert_eq!(actual.as_slice(),expected.as_slice());
++        }
++    }
++    #[test]
++    fn priority_probe_slot_parity_reuse_and_scoped_receipt() {
++        let mut case=case();let originals=case.moves.as_slice().to_vec();
++        let mut expected=MoveList::new();let mut actual=MoveList::new();
++        let mut native=OrderingScratch::new();let mut scratch=ProbeScratch::new();
++        let (_,receipt)=with_worker(|handle| {
++            assert_eq!((handle.placement().cpu,handle.placement().affinity_count),(6,1));
++            for length in [0,1,2,31,32,33,511,512] {
++                case.moves.len=length;
++                for index in 0..length {case.moves.moves[index]=originals[index%originals.len()];}
++                native_order(&case,&mut expected,&mut native)?;
++                refactored_order(&case,&mut actual,&mut scratch)?;
++                assert_eq!(actual.as_slice(),expected.as_slice());
++                split_order(handle,&case,&mut actual,&mut scratch)?;
++                assert_eq!(actual.as_slice(),expected.as_slice());
++            }
++            assert_eq!((handle.snapshot().submitted,handle.snapshot().completed,handle.snapshot().retired),(8,8,8));
++            Ok(())
++        }).unwrap();
++        assert_eq!((receipt.submitted,receipt.completed,receipt.retired),(8,8,8));
++        assert!(receipt.joined && receipt.closed);assert_eq!(receipt.errors,0);
++        let (_,idle)=with_worker(|_|Ok(())).unwrap();
++        assert_eq!((idle.submitted,idle.completed,idle.retired),(0,0,0));assert!(idle.joined);
++    }
++    #[test]
++    fn priority_probe_owner_panic_drains_borrow_and_allows_real_reuse() {
++        let case=case();let actual=case.moves.clone();
++        let entered=std::cell::Cell::new(false);
++        let result=with_worker(|handle| {
++            entered.set(true);
++            handle.shared.hooks.pause.store(true,Ordering::Release);
++            let shared=handle.shared;
++            let panicking=AtomicBool::new(false);
++            std::thread::scope(|scope| {
++                scope.spawn(|| {
++                    while !panicking.load(Ordering::Acquire) {spin_loop();}
++                    shared.hooks.release.store(true,Ordering::Release);
++                });
++                let caught=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                    handle.with_suffix(&case,actual.as_slice(),actual.len/2,|| {
++                        while !shared.hooks.entered.load(Ordering::Acquire) {spin_loop();}
++                        panicking.store(true,Ordering::Release);panic!("controlled priority owner panic");
++                    },|(),_|())
++                }));
++                assert!(caught.is_err());
++            });
++            assert_eq!((handle.snapshot().completed,handle.snapshot().retired),(1,1));
++            handle.shared.hooks.pause.store(false,Ordering::Release);
++            let keys=handle.with_suffix(&case,actual.as_slice(),0,||(),|(),keys|keys.to_vec())?;
++            assert_eq!(keys,actual.as_slice().iter().map(|&m|priority(&case,m)).collect::<Vec<_>>());
++            assert_eq!((handle.snapshot().completed,handle.snapshot().retired),(2,2));
++            let consumed=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                handle.with_suffix(&case,actual.as_slice(),0,||(),|(),_| {
++                    panic!("controlled priority consume panic")
++                })
++            }));
++            assert!(consumed.is_err());
++            assert_eq!((handle.snapshot().completed,handle.snapshot().retired),(3,3));
++            handle.with_suffix(&case,actual.as_slice(),actual.len,||(),|(),keys|assert!(keys.is_empty()))?;
++            assert_eq!((handle.snapshot().completed,handle.snapshot().retired),(4,4));
++            Ok(())
++        });
++        assert!(entered.get());
++        assert!(result.is_err()); // Sticky owner-panic evidence prevents a clean receipt.
++    }
++    #[test]
++    fn priority_probe_helper_panic_joins_before_borrow_returns() {
++        let case=case();let moves=case.moves.clone();
++        let entered=std::cell::Cell::new(false);
++        let result=with_worker(|handle| {
++            entered.set(true);
++            handle.shared.hooks.panic_next.store(true,Ordering::Release);
++            let failure=handle.with_suffix(&case,moves.as_slice(),0,||(),|(),_|());
++            assert!(failure.is_err());assert!(handle.snapshot().joined);
++            assert_eq!((handle.snapshot().submitted,handle.snapshot().completed,handle.snapshot().retired),(1,0,1));
++            Ok(())
++        });
++        assert!(entered.get());
++        assert!(result.is_err());
++    }
++    #[test]
++    fn priority_probe_invalid_slot_and_epoch_do_not_publish() {
++        let case=case();
++        let entered=std::cell::Cell::new(false);
++        let result=with_worker(|handle| {
++            entered.set(true);
++            assert!(handle.with_suffix(&case,case.moves.as_slice(),case.moves.len+1,||(),|(),_|()).is_err());
++            assert_eq!(handle.snapshot().submitted,0);
++            handle.next_epoch=u64::MAX;
++            assert!(handle.with_suffix(&case,case.moves.as_slice(),0,||(),|(),_|()).is_err());
++            assert_eq!(handle.snapshot().submitted,0);Ok(())
++        });
++        assert!(entered.get());
++        assert!(result.is_err());
++    }
++}

@@ -1,0 +1,379 @@
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -897,7 +897,7 @@
+         let order_journal = self.learning.research_sink();
+         #[cfg(feature = "branch-transactions")]
+         let order_input = order_journal.as_ref().map(|_| self.candidates[p].as_slice().to_vec());
+-        tactical::order_by(&mut self.candidates[p], &mut self.ordering, |movement| {
++        tactical::order_ordinary_by(&mut self.candidates[p], &mut self.ordering, |movement| {
+             policy::priority(
+                 &position,
+                 &self.evaluator.root,
+--- a/src/tactical.rs
++++ b/src/tactical.rs
+@@ -335,11 +335,13 @@
+     });
+ }
+ 
+-pub fn order_by(
+-    list: &mut MoveList,
++// Score exactly once in original input order. Preferred moves are written
++// backwards; low (0/1) moves retain their original order for both callers.
++fn partition_by(
++    list: &MoveList,
+     workspace: &mut OrderingScratch,
+     mut priority_for: impl FnMut(Move) -> u32,
+-) {
++) -> (usize, usize) {
+     let scratch = &mut workspace.moves;
+     let priorities = &mut workspace.priorities;
+     let mut low = 0;
+@@ -355,11 +357,93 @@
+             low += 1;
+         }
+     }
+-    priority_sequence(&mut scratch[first..], &mut priorities[first..]);
++    (low, first)
++}
++
++pub fn order_by(
++    list: &mut MoveList,
++    workspace: &mut OrderingScratch,
++    priority_for: impl FnMut(Move) -> u32,
++) {
++    let (low, first) = partition_by(list, workspace, priority_for);
++    let scratch = &mut workspace.moves;
++    priority_sequence(&mut scratch[first..], &mut workspace.priorities[first..]);
+     let preferred = MOVE_CAPACITY - first;
+     list.moves[..preferred].copy_from_slice(&scratch[first..]);
+     list.moves[preferred..preferred + low].copy_from_slice(&scratch[..low]);
+ }
++
++// Empty leaves have a separate index sentinel, so every u32 priority is usable.
++const NO_MERGE_HEAD: usize = usize::MAX;
++
++#[inline]
++fn merge_winner(left: usize, right: usize, priorities: &[u32]) -> usize {
++    if left == NO_MERGE_HEAD {
++        right
++    } else if right == NO_MERGE_HEAD
++        || priorities[left] > priorities[right]
++        || (priorities[left] == priorities[right] && left < right)
++    {
++        left
++    } else {
++        right
++    }
++}
++
++/// Ordinary-only representation of ORDER-PRIORITY-SEQUENCE. The gap-six
++/// insertion pass is unchanged. Its six decreasing chains are then merged
++/// straight into the final preferred output instead of gap-one shifting.
++/// Equal keys use the current post-gap-six slot, NOT residue/input/move order.
++/// Public and quiescence ordering retain the original common sorter above.
++pub(crate) fn order_ordinary_by(
++    list: &mut MoveList,
++    workspace: &mut OrderingScratch,
++    priority_for: impl FnMut(Move) -> u32,
++) {
++    let (low, first) = partition_by(list, workspace, priority_for);
++    let scratch = &mut workspace.moves[first..];
++    let priorities = &mut workspace.priorities[first..];
++    let preferred = scratch.len();
++    for index in 6..preferred {
++        let movement = scratch[index];
++        let priority = priorities[index];
++        let mut cursor = index;
++        while cursor >= 6 && priorities[cursor - 6] < priority {
++            scratch[cursor] = scratch[cursor - 6];
++            priorities[cursor] = priorities[cursor - 6];
++            cursor -= 6;
++        }
++        scratch[cursor] = movement;
++        priorities[cursor] = priority;
++    }
++
++    // Eight fixed leaves: six residue heads and two permanently empty leaves.
++    // A chain's head advances by six. Three winner updates follow each output.
++    let mut tree = [NO_MERGE_HEAD; 16];
++    for residue in 0..6.min(preferred) {
++        tree[8 + residue] = residue;
++    }
++    for node in (1..8).rev() {
++        tree[node] = merge_winner(tree[2 * node], tree[2 * node + 1], priorities);
++    }
++    for output in &mut list.moves[..preferred] {
++        let winner = tree[1];
++        *output = scratch[winner];
++        let mut node = 8 + winner % 6;
++        let next = winner + 6;
++        tree[node] = if next < preferred { next } else { NO_MERGE_HEAD };
++        node /= 2;
++        while node != 0 {
++            tree[node] = merge_winner(tree[2 * node], tree[2 * node + 1], priorities);
++            node /= 2;
++        }
++    }
++    list.moves[preferred..preferred + low].copy_from_slice(&workspace.moves[..low]);
++}
++
++#[cfg(test)]
++#[path = "tactical/ordinary_merge_tests.rs"]
++mod ordinary_merge_tests;
+ 
+ #[cfg(test)]
+ mod tests {
+--- /dev/null
++++ b/src/tactical/ordinary_merge_tests.rs
+@@ -0,0 +1,251 @@
++use super::*;
++use crate::evaluator::Evaluator;
++use crate::influence::Influence;
++use crate::movegen::generate_legal;
++use crate::ordinary_policy::{self, Learning};
++
++// Independent legacy implementation: no production partition, priority_sequence,
++// gap-six helper or winner function. Keys are cached in original input order.
++fn legacy(input: &[Move], keys: &[u32]) -> Vec<Move> {
++    assert_eq!(input.len(), keys.len());
++    let mut high: Vec<(Move, u32)> = input.iter().copied().zip(keys.iter().copied())
++        .filter(|&(_, key)| key > 1).collect();
++    let low: Vec<Move> = input.iter().copied().zip(keys.iter().copied())
++        .filter_map(|(movement, key)| (key <= 1).then_some(movement)).collect();
++    high.reverse();
++    for gap in [6, 1] {
++        for index in gap..high.len() {
++            let value = high[index];
++            let mut cursor = index;
++            while cursor >= gap && high[cursor - gap].1 < value.1 {
++                high[cursor] = high[cursor - gap];
++                cursor -= gap;
++            }
++            high[cursor] = value;
++        }
++    }
++    high.into_iter().map(|(movement, _)| movement).chain(low).collect()
++}
++
++fn tagged(keys: &[u32]) -> MoveList {
++    assert!(keys.len() <= MOVE_CAPACITY);
++    let mut list = MoveList::new();
++    // Tagged moves are identities only; synthetic tests never decode them.
++    list.moves.fill(Move(0xffff));
++    for index in 0..keys.len() {
++        list.push(Move((index + 1) as u16));
++    }
++    list
++}
++
++fn assert_keys(keys: &[u32], scratch: &mut OrderingScratch) {
++    let mut list = tagged(keys);
++    let before = list.moves;
++    let expected = legacy(list.as_slice(), keys);
++    order_ordinary_by(&mut list, scratch, |movement| keys[movement.0 as usize - 1]);
++    assert_eq!(list.as_slice(), expected.as_slice(), "keys={keys:?}");
++    assert_eq!(list.len, keys.len());
++    assert_eq!(&list.moves[list.len..], &before[list.len..]);
++}
++
++#[test]
++fn ordinary_merge_exhaustive_preferred_keys() {
++    let mut scratch = OrderingScratch::new();
++    for len in 0..=9 {
++        for mut code in 0..3usize.pow(len as u32) {
++            let mut keys = vec![0; len];
++            for key in &mut keys {
++                *key = [2, 3, u32::MAX][code % 3];
++                code /= 3;
++            }
++            assert_keys(&keys, &mut scratch);
++        }
++    }
++}
++
++#[test]
++fn ordinary_merge_exhaustive_low_partition() {
++    let mut scratch = OrderingScratch::new();
++    for len in 0..=7 {
++        for mut code in 0..4usize.pow(len as u32) {
++            let mut keys = vec![0; len];
++            for key in &mut keys {
++                *key = [0, 1, 2, u32::MAX][code % 4];
++                code /= 4;
++            }
++            assert_keys(&keys, &mut scratch);
++        }
++    }
++}
++
++#[test]
++fn ordinary_merge_all_lengths_full_width_and_exhaustion() {
++    let mut scratch = OrderingScratch::new();
++    // Includes all partially populated leaf sets, every chain-exhaustion shape,
++    // the released 230-move limit and the native storage limit of 512.
++    for len in 0..=MOVE_CAPACITY {
++        for pattern in 0..7 {
++            let keys: Vec<u32> = (0..len).map(|i| match pattern {
++                0 => u32::MAX,
++                1 => (i % 2) as u32,
++                2 => (i as u32).wrapping_mul(0x9e37_79b9),
++                3 => u32::MAX.wrapping_sub((i as u32).wrapping_mul(0x0101_0101)),
++                4 => [u32::MAX, 2, 2, 0, 1, 0x8000_0000, 3][i % 7],
++                5 => if i % 17 == 0 { u32::MAX } else { 0 },
++                _ => 2 + (i % 6) as u32,
++            }).collect();
++            assert_keys(&keys, &mut scratch);
++        }
++    }
++}
++
++#[test]
++fn ordinary_merge_winner_empty_max_and_slot_ties() {
++    let keys = [u32::MAX, u32::MAX, 2, 2, 2, 2, 2];
++    let empty = NO_MERGE_HEAD;
++    assert_eq!(merge_winner(empty, empty, &[]), empty);
++    assert_eq!(merge_winner(empty, 0, &keys), 0);
++    assert_eq!(merge_winner(0, empty, &keys), 0);
++    assert_eq!(merge_winner(1, 0, &keys), 0);
++    assert_eq!(merge_winner(0, 1, &keys), 0);
++    // Slot one must beat slot six despite residue one being greater than zero.
++    assert_eq!(merge_winner(6, 1, &[2; 7]), 1);
++    assert_eq!(merge_winner(6, 0, &keys), 0);
++    let mut scratch = OrderingScratch::new();
++    for len in 0..=19 {
++        assert_keys(&vec![u32::MAX; len], &mut scratch);
++        let keys: Vec<u32> = (0..len).map(|i| if i % 6 == 0 { 2 } else { u32::MAX }).collect();
++        assert_keys(&keys, &mut scratch);
++    }
++}
++
++#[test]
++fn ordinary_merge_post_gap_six_tie_order() {
++    // The preferred reverse partition is tags 7,6,5,4,3,2,1 with keys
++    // 2,2,2,2,2,2,3. Gap six moves tag1 to slot0 and tag7 to slot6.
++    // Its final equal-key suffix is slots1..6, not original or residue order.
++    let mut list = tagged(&[3, 2, 2, 2, 2, 2, 2]);
++    order_ordinary_by(&mut list, &mut OrderingScratch::new(), |movement| {
++        if movement == Move(1) { 3 } else { 2 }
++    });
++    assert_eq!(list.as_slice(), &[Move(1), Move(6), Move(5), Move(4), Move(3), Move(2), Move(7)]);
++}
++
++#[test]
++fn ordinary_merge_scores_once_in_input_order() {
++    let keys = [0, u32::MAX, 1, 2, 3, 2, u32::MAX, 0, 1, 3, 2, 2, 3];
++    let mut list = tagged(&keys);
++    let input = list.as_slice().to_vec();
++    let expected = legacy(&input, &keys);
++    let mut trace = Vec::new();
++    order_ordinary_by(&mut list, &mut OrderingScratch::new(), |movement| {
++        let key = keys[trace.len()];
++        trace.push(movement);
++        key
++    });
++    assert_eq!(trace, input);
++    assert_eq!(list.as_slice(), expected.as_slice());
++}
++
++#[test]
++fn ordinary_merge_reuses_scratch_without_changing_q() {
++    let mut scratch = OrderingScratch::new();
++    for len in [512, 7, 0, 231, 1, 6, 13, 230, 2, 511] {
++        let keys: Vec<u32> = (0..len).map(|i| [1, u32::MAX, 0, 2, 3][i % 5]).collect();
++        assert_keys(&keys, &mut scratch);
++        let mut q = tagged(&keys);
++        let expected = legacy(q.as_slice(), &keys);
++        order_by(&mut q, &mut scratch, |movement| keys[movement.0 as usize - 1]);
++        assert_eq!(q.as_slice(), expected.as_slice());
++        assert_keys(&keys.iter().rev().copied().collect::<Vec<_>>(), &mut scratch);
++    }
++}
++
++fn policy_cases() -> impl Iterator<Item = Position> {
++    [
++        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
++        "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
++        "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1",
++    ].into_iter().map(|fen| Position::from_fen(fen).unwrap())
++}
++
++fn learned() -> Learning {
++    let mut learning = Learning::default();
++    for (side, pieces) in learning.history.iter_mut().enumerate() {
++        for (kind, squares) in pieces.iter_mut().enumerate() {
++            for (square, value) in squares.iter_mut().enumerate() {
++                *value = [0, 1, 2, u32::MAX, 0xffff_0000, 0x8000_0000][(side + kind + square) % 6];
++            }
++        }
++    }
++    learning.total = 123;
++    learning
++}
++
++#[test]
++fn ordinary_merge_real_policy_complete_order_and_state() {
++    let mut scratch = OrderingScratch::new();
++    for position in policy_cases() {
++        let before = position;
++        let root = Evaluator::<true>::new(&position).root;
++        let map = Influence::build(&position);
++        let mut original = MoveList::new();
++        generate_legal(&position, &mut original);
++        assert!(original.len >= 2);
++        let mut learning = learned();
++        learning.killers[2] = [original.moves[0], original.moves[1]];
++        let history_before = learning.history;
++        let killers_before = learning.killers;
++        for hint in [None, Some(original.moves[0]), Some(original.moves[original.len - 1])] {
++            let keys: Vec<u32> = original.as_slice().iter().map(|&movement| {
++                ordinary_policy::priority(&position, &root, &map, &learning, 2, hint, movement)
++            }).collect();
++            let expected = legacy(original.as_slice(), &keys);
++            let mut actual = original.clone();
++            order_ordinary_by(&mut actual, &mut scratch, |movement| {
++                ordinary_policy::priority(&position, &root, &map, &learning, 2, hint, movement)
++            });
++            assert_eq!(actual.as_slice(), expected.as_slice());
++            assert_eq!(actual.len, original.len);
++            assert_eq!(&actual.moves[actual.len..], &original.moves[original.len..]);
++        }
++        assert_eq!(position, before);
++        assert_eq!(map, Influence::build(&position));
++        assert_eq!(learning.history, history_before);
++        assert_eq!(learning.killers, killers_before);
++        assert_eq!(learning.total, 123);
++    }
++}
++
++#[cfg(feature = "branch-transactions")]
++#[test]
++fn ordinary_merge_journal_replays_legacy_order() {
++    use crate::branch_journal::{Event, Sink};
++    use crate::pawn_structure::PawnCache;
++    use crate::remembered::RememberedTable;
++
++    for position in policy_cases() {
++        let root = Evaluator::<true>::new(&position).root;
++        let influence = Influence::build(&position);
++        let mut learning = learned();
++        let mut list = MoveList::new();
++        generate_legal(&position, &mut list);
++        let input = list.as_slice().to_vec();
++        let preferred = input.first().copied();
++        order_ordinary_by(&mut list, &mut OrderingScratch::new(), |movement| {
++            ordinary_policy::priority(&position, &root, &influence, &learning, 2, preferred, movement)
++        });
++        let sink = Sink::new(1);
++        sink.record(Event::OrderMain {
++            position, influence, ply: 2, preferred, input, expected: list.as_slice().to_vec(),
++        });
++        // The untouched replay path still uses common gap6+gap1 order_by.
++        let result = sink.finish().replay(
++            &root, &mut RememberedTable::from_tts(65536).unwrap(),
++            &mut learning, &mut PawnCache::new(),
++        );
++        assert!(result.accepted(), "{result:?}");
++        assert_eq!(result.counts.order_main, 1);
++    }
++}

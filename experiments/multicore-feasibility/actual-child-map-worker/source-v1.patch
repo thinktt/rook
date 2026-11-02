@@ -1,0 +1,962 @@
+diff --git a/src/actual_child_map.rs b/src/actual_child_map.rs
+new file mode 100644
+--- /dev/null
++++ b/src/actual_child_map.rs
+@@ -0,0 +1,277 @@
++//! One owned outstanding actual-MAIN map, with try-only demand and real retirement.
++//! No Search/Node borrow, raw payload cell, TT/cache, relation charge or worker pool.
++use crate::{influence::Influence, position::Position};
++use std::marker::PhantomData;
++use std::rc::Rc;
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
++use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
++use std::sync::{Arc, Condvar, Mutex, MutexGuard};
++use std::thread::{self, JoinHandle};
++
++const LIVE:u8=0; const NO_MAP:u8=1; const LATE:u8=2; const SUPPLIED:u8=3;
++const TRANSPORT:u64=1; const IDENTITY:u64=2; const LIFECYCLE:u64=4; const EXHAUSTED:u64=8;
++fn bump(value:&mut u64,errors:&mut u64){if let Some(next)=value.checked_add(1){*value=next;}else{*errors|=EXHAUSTED;}}
++const NAME:&str="rook2-map-child";
++struct Job {epoch:u64,id:u64,position:Position}
++struct Done {epoch:u64,id:u64,map:Influence}
++struct Registration {id:AtomicU64,reason:AtomicU8}
++impl Registration {fn new()->Self {Self{id:AtomicU64::new(0),reason:AtomicU8::new(LIVE)}}}
++/// Owner-only cancellation metadata; never a payload publication primitive.
++/// !Send/!Sync prevents moving a live frame token across coordinator threads.
++#[must_use]
++pub(crate) struct Ticket {epoch:u64,id:u64,registration:Arc<Registration>,armed:bool,_owner:PhantomData<Rc<()>>}
++impl Ticket {
++    fn abandon(&mut self,reason:u8) {
++        if self.armed && self.registration.id.load(Ordering::Relaxed)==self.id {
++            self.registration.reason.store(reason,Ordering::Relaxed);
++        }
++        self.armed=false;
++    }
++}
++impl Drop for Ticket {fn drop(&mut self){self.abandon(NO_MAP);}}
++#[derive(Clone,Copy)] struct Outstanding {epoch:u64,id:u64}
++#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
++pub(crate) struct Stats {
++    pub eligible:u64,pub submitted:u64,pub busy:u64,pub demand_ready:u64,pub demand_late:u64,
++    pub no_map:u64,pub supplied:u64,pub completed:u64,pub used:u64,pub discarded:u64,
++    pub epochs:u64,pub max_outstanding:u64,
++}
++#[derive(Default)] struct Control {
++    ready:bool,parked:bool,exited:bool,failure:Option<String>,
++    tid:i32,cpu:i32,affinity_count:usize,started:u64,completed:u64,
++}
++struct Shared {active:AtomicBool,stopping:AtomicBool,failed:AtomicBool,done_id:AtomicU64,control:Mutex<Control>,wake:Condvar,
++    #[cfg(test)] gates:tests::Gates}
++impl Shared {
++    fn new()->Self {Self{active:AtomicBool::new(false),stopping:AtomicBool::new(false),failed:AtomicBool::new(false),done_id:AtomicU64::new(0),
++        control:Mutex::new(Control::default()),wake:Condvar::new(),#[cfg(test)] gates:tests::Gates::new()}}
++    fn lock(&self)->MutexGuard<'_,Control>{self.control.lock().unwrap_or_else(|e|e.into_inner())}
++}
++
++pub(crate) struct Worker {
++    request:Option<SyncSender<Job>>,result:Receiver<Done>,shared:Arc<Shared>,thread:Option<JoinHandle<()>>,
++    registration:Arc<Registration>,outstanding:Option<Outstanding>,epoch:u64,next_id:u64,depth:usize,
++    stats:Stats,errors:u64,joined:bool,
++}
++impl Worker {
++    pub(crate) fn start()->Result<Self,String> {
++        let (request,jobs)=mpsc::sync_channel(1);let (results,result)=mpsc::sync_channel(1);
++        let shared=Arc::new(Shared::new());let runner=Arc::clone(&shared);
++        let handle=thread::Builder::new().name(NAME.into()).stack_size(256*1024).spawn(move||{
++            // panic=abort production cannot reach this unwind cleanup; native failure is terminal.
++            let mut totals=(0u64,0u64);
++            let returned=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||run(&runner,jobs,results,&mut totals)));
++            let mut state=runner.lock();state.started=totals.0;state.completed=totals.1;
++            match returned {
++                Ok(Ok(()))=>{},
++                Ok(Err(error))=>{state.failure=Some(error);runner.failed.store(true,Ordering::Release);},
++                Err(_)=>{state.failure=Some("actual-child map helper panicked".into());runner.failed.store(true,Ordering::Release);},
++            }
++            state.exited=true;state.parked=true;runner.wake.notify_all();
++        }).map_err(|e|format!("cannot start actual-child map helper: {e}"))?;
++        let mut worker=Self{request:Some(request),result,shared,thread:Some(handle),registration:Arc::new(Registration::new()),
++            outstanding:None,epoch:0,next_id:0,depth:0,stats:Stats::default(),errors:0,joined:false};
++        if let Err(error)=worker.wait(|s|s.ready&&s.parked) {worker.errors|=LIFECYCLE;let _=worker.shutdown();return Err(error);}
++        Ok(worker)
++    }
++    fn wait(&self,predicate:impl Fn(&Control)->bool)->Result<(),String> {
++        let mut state=self.shared.lock();
++        loop {
++            if let Some(error)=&state.failure{return Err(error.clone());}
++            if predicate(&state){return Ok(());}
++            if state.exited{return Err("actual-child map helper exited".into());}
++            state=self.shared.wake.wait(state).unwrap_or_else(|e|e.into_inner());
++        }
++    }
++    fn healthy(&mut self)->bool {
++        if self.shared.failed.load(Ordering::Acquire){self.errors|=TRANSPORT;}
++        self.errors==0&&!self.joined
++    }
++    pub(crate) fn activate(&mut self)->Result<usize,String> {
++        if !self.healthy(){return Err("actual-child map worker is terminal".into());}
++        let saved=self.depth;
++        let Some(next)=self.depth.checked_add(1) else {self.errors|=EXHAUSTED;return Err("map scope depth exhausted".into());};
++        if saved==0 {
++            if self.outstanding.is_some(){self.errors|=LIFECYCLE;return Err("map activation has old outstanding job".into());}
++            let Some(epoch)=self.epoch.checked_add(1) else {self.errors|=EXHAUSTED;return Err("map epoch exhausted".into());};
++            self.epoch=epoch;bump(&mut self.stats.epochs,&mut self.errors);
++            {let _state=self.shared.lock();self.shared.active.store(true,Ordering::Release);self.shared.wake.notify_all();}
++            if let Err(error)=self.wait(|s|!s.parked){self.errors|=LIFECYCLE;return Err(error);}
++        }
++        self.depth=next;Ok(saved)
++    }
++    fn exact(&self,done:&Done)->bool {
++        self.outstanding.is_some_and(|o|o.epoch==done.epoch&&o.id==done.id)
++    }
++    fn clear(&mut self){self.outstanding=None;self.registration.id.store(0,Ordering::Relaxed);self.registration.reason.store(LIVE,Ordering::Relaxed);}
++    fn reap(&mut self) {
++        let Some(outstanding)=self.outstanding else{return;};
++        if self.registration.reason.load(Ordering::Relaxed)==LIVE
++            || self.shared.done_id.load(Ordering::Acquire)!=outstanding.id{return;}
++        match self.result.try_recv() {
++            Ok(done)=>{
++                if !self.exact(&done){self.errors|=IDENTITY;return;}
++                // Owned map is discarded before admitting any replacement job.
++                drop(done);bump(&mut self.stats.completed,&mut self.errors);bump(&mut self.stats.discarded,&mut self.errors);
++                match self.registration.reason.load(Ordering::Relaxed){NO_MAP=>bump(&mut self.stats.no_map,&mut self.errors),SUPPLIED=>bump(&mut self.stats.supplied,&mut self.errors),_=>{}}
++                self.clear();
++            },
++            Err(TryRecvError::Empty)=>{},Err(TryRecvError::Disconnected)=>self.errors|=TRANSPORT,
++        }
++    }
++    pub(crate) fn submit(&mut self,position:&Position)->Option<Ticket> {
++        bump(&mut self.stats.eligible,&mut self.errors);
++        if self.depth==0||!self.healthy(){self.errors|=LIFECYCLE;return None;}
++        self.reap();if !self.healthy(){return None;}
++        if self.outstanding.is_some(){bump(&mut self.stats.busy,&mut self.errors);return None;}
++        let Some(id)=self.next_id.checked_add(1) else {self.errors|=EXHAUSTED;return None;};self.next_id=id;
++        let job=Job{epoch:self.epoch,id,position:*position};
++        self.registration.reason.store(LIVE,Ordering::Relaxed);self.registration.id.store(id,Ordering::Relaxed);
++        self.outstanding=Some(Outstanding{epoch:self.epoch,id});
++        if self.request.as_ref().is_none_or(|sender|sender.try_send(job).is_err()) {
++            self.errors|=TRANSPORT;self.clear();return None;
++        }
++        bump(&mut self.stats.submitted,&mut self.errors);self.stats.max_outstanding=1;
++        Some(Ticket{epoch:self.epoch,id,registration:Arc::clone(&self.registration),armed:true,_owner:PhantomData})
++    }
++    /// Caller is the original scratch-None boundary. Install128B before flight clear.
++    pub(crate) fn take_into(&mut self,ticket:&mut Option<Ticket>,scratch:&mut Option<Influence>) {
++        if scratch.is_some(){if let Some(mut t)=ticket.take(){t.abandon(SUPPLIED);}return;}
++        let Some(t)=ticket.as_mut() else{return;};
++        if !t.armed{return;}
++        if !Arc::ptr_eq(&t.registration,&self.registration)
++            || !self.outstanding.is_some_and(|o|o.epoch==t.epoch&&o.id==t.id)
++            || self.registration.id.load(Ordering::Relaxed)!=t.id
++            || self.registration.reason.load(Ordering::Relaxed)!=LIVE {
++            self.errors|=IDENTITY;t.abandon(LATE);return;
++        }
++        if !self.healthy(){t.abandon(LATE);return;}
++        #[cfg(test)] tests::prepare_demand(&self.shared,t.id);
++        #[cfg(test)] let forced_miss=tests::forced_miss();
++        #[cfg(not(test))] let forced_miss=false;
++        // Exactly one readiness check; do not enter a channel whose sender may
++        // still be copying an unpublished result. No completion wait/grace.
++        let published=self.shared.done_id.load(Ordering::Acquire)==t.id;
++        let completion=if forced_miss||!published{Err(TryRecvError::Empty)}else{self.result.try_recv()};
++        match completion {
++            Ok(done)=>{
++                if !self.exact(&done){self.errors|=IDENTITY;t.abandon(LATE);return;}
++                *scratch=Some(done.map); // Owner storage is complete before any new admission.
++                t.armed=false;bump(&mut self.stats.completed,&mut self.errors);bump(&mut self.stats.used,&mut self.errors);bump(&mut self.stats.demand_ready,&mut self.errors);self.clear();
++            },
++            Err(TryRecvError::Empty)=>{bump(&mut self.stats.demand_late,&mut self.errors);t.abandon(LATE);},
++            Err(TryRecvError::Disconnected)=>{self.errors|=TRANSPORT;t.abandon(LATE);},
++        }
++        ticket.take();
++    }
++    fn drain(&mut self)->Result<(),String> {
++        if self.outstanding.is_some()&&self.registration.reason.load(Ordering::Relaxed)==LIVE {
++            self.registration.reason.store(NO_MAP,Ordering::Relaxed);
++        }
++        while self.outstanding.is_some() {
++            self.reap();
++            if !self.healthy(){return Err("actual-child map failed during drain".into());}
++            if self.outstanding.is_some(){thread::yield_now();}
++        }
++        Ok(())
++    }
++    pub(crate) fn restore(&mut self,saved:usize)->Result<(),String> {
++        if self.joined {self.depth=0;return if self.errors==0{Ok(())}else{Err("map worker is terminal".into())};}
++        if saved>self.depth {self.errors|=LIFECYCLE;return Err("invalid map scope restoration".into());}
++        self.depth=saved;if saved!=0{return Ok(());}
++        let drained=self.drain();
++        {let _state=self.shared.lock();self.shared.active.store(false,Ordering::Release);self.shared.wake.notify_all();}
++        let parked=self.wait(|s|s.parked);
++        if drained.is_err()||parked.is_err(){self.errors|=LIFECYCLE;let _=self.shutdown();}
++        drained.and(parked)
++    }
++    pub(crate) fn depth(&self)->usize{self.depth}
++    pub(crate) fn invalidate(&mut self){self.errors|=LIFECYCLE;}
++    #[cfg(test)] pub(crate) fn stats(&self)->Stats{self.stats}
++    #[cfg(test)] pub(crate) fn helper_tid(&self)->i32{self.shared.lock().tid}
++    pub(crate) fn parked(&self)->bool {let c=self.shared.lock();self.depth==0&&self.outstanding.is_none()&&c.ready&&c.parked&&!c.exited&&!self.joined&&self.errors==0&&!self.shared.failed.load(Ordering::Acquire)}
++    pub(crate) fn joined(&self)->bool{self.joined}
++    pub(crate) fn shutdown(&mut self)->Result<(),String> {
++        if self.joined{return if self.errors==0{Ok(())}else{Err("map worker closed with failure".into())};}
++        let drained=if self.outstanding.is_some(){self.drain()}else{Ok(())};
++        if drained.is_err(){self.errors|=LIFECYCLE;}
++        self.depth=0;
++        {let _state=self.shared.lock();self.shared.stopping.store(true,Ordering::Release);self.shared.active.store(false,Ordering::Release);self.shared.wake.notify_all();}
++        self.request.take();
++        if let Some(handle)=self.thread.take(){if handle.join().is_err(){self.errors|=TRANSPORT;}}
++        // Real thread exit retires all input/output accesses, even a failed job.
++        self.joined=true;if self.shared.failed.load(Ordering::Acquire){self.errors|=TRANSPORT;}
++        if self.outstanding.is_some(){self.errors|=TRANSPORT;self.clear();}
++        if self.errors==0{Ok(())}else{Err("actual-child map worker closed with failure".into())}
++    }
++    pub(crate) fn report(&mut self,requested:usize,configured:usize)->String {
++        let _=self.shutdown();let c=self.shared.lock();let s=self.stats;
++        let valid=requested==4&&configured==4&&self.errors==0&&self.joined&&c.exited&&self.outstanding.is_none()&&self.depth==0
++            &&s.eligible==s.submitted+s.busy&&s.submitted==s.completed&&s.completed==s.used+s.discarded
++            &&s.submitted==s.demand_ready+s.demand_late+s.no_map+s.supplied
++            &&c.started==c.completed&&c.completed==s.completed;
++        format!(concat!("{{\"schema\":\"rook2-actual-child-map-v1\",\"enabled\":true,\"valid\":{},\"closed\":{},\"errors\":{},",
++            "\"requested_threads\":{},\"configured_threads\":{},\"helper_name\":\"rook2-map-child\",\"helper_tid\":{},\"helper_cpu\":{},\"helper_affinity_count\":{},",
++            "\"position_bytes\":{},\"map_bytes\":{},\"eligible\":{},\"submitted\":{},\"busy\":{},\"demand_ready\":{},\"demand_late\":{},\"no_map\":{},\"supplied\":{},",
++            "\"completed\":{},\"used\":{},\"discarded\":{},\"worker_started\":{},\"worker_completed\":{},\"epochs\":{},\"max_outstanding\":{},\"outstanding\":{}}}"),
++            valid,self.joined,self.errors,requested,configured,c.tid,c.cpu,c.affinity_count,std::mem::size_of::<Position>(),std::mem::size_of::<Influence>(),
++            s.eligible,s.submitted,s.busy,s.demand_ready,s.demand_late,s.no_map,s.supplied,s.completed,s.used,s.discarded,c.started,c.completed,s.epochs,s.max_outstanding,usize::from(self.outstanding.is_some()))
++    }
++}
++impl Drop for Worker {fn drop(&mut self){let _=self.shutdown();}}
++
++fn run(shared:&Shared,jobs:Receiver<Job>,results:SyncSender<Done>,totals:&mut (u64,u64))->Result<(),String> {
++    let (tid,cpu,affinity_count)=pin_helper()?;
++    {let mut c=shared.lock();c.ready=true;c.parked=true;c.tid=tid;c.cpu=cpu;c.affinity_count=affinity_count;shared.wake.notify_all();}
++    loop {
++        {
++            let mut c=shared.lock();c.parked=true;c.started=totals.0;c.completed=totals.1;shared.wake.notify_all();
++            while !shared.active.load(Ordering::Acquire)&&!shared.stopping.load(Ordering::Acquire) {
++                c=shared.wake.wait(c).unwrap_or_else(|e|e.into_inner());
++            }
++            if shared.stopping.load(Ordering::Acquire){return Ok(());}
++            c.parked=false;shared.wake.notify_all();
++        }
++        while shared.active.load(Ordering::Acquire)&&!shared.stopping.load(Ordering::Acquire) {
++            match jobs.try_recv() {
++                Ok(job)=>{
++                    totals.0=totals.0.checked_add(1).ok_or("map worker counter exhausted")?;
++                    #[cfg(test)] tests::pause(&shared.gates.before_build);
++                    let done={let Job{epoch,id,position}=job;
++                        let map=Influence::build_coherent(&position);Done{epoch,id,map}};
++                    #[cfg(test)] tests::pause(&shared.gates.before_done);
++                    totals.1=totals.1.checked_add(1).ok_or("map worker counter exhausted")?;
++                    // All job reads/kernel writes and accounting precede send.
++                    let published_id=done.id;
++                    results.try_send(done).map_err(|_|"map result transport full/disconnected".to_string())?;
++                    #[cfg(test)] tests::pause(&shared.gates.before_ready);
++                    // Channel owns fully copied output; every input read and
++                    // per-job action ends before this real done publication.
++                    shared.done_id.store(published_id,Ordering::Release);
++                },
++                Err(TryRecvError::Empty)=>std::hint::spin_loop(),
++                Err(TryRecvError::Disconnected)=>return Ok(()),
++            }
++        }
++        if shared.stopping.load(Ordering::Acquire){return Ok(());}
++    }
++}
++
++#[cfg(target_os="linux")]
++fn pin_helper()->Result<(i32,i32,usize),String> {
++    extern "C" {fn sched_setaffinity(pid:i32,bytes:usize,mask:*const u64)->i32;
++        fn sched_getaffinity(pid:i32,bytes:usize,mask:*mut u64)->i32;fn sched_getcpu()->i32;fn gettid()->i32;}
++    let mut mask=[0u64;16];mask[0]=1<<2;
++    // Only this newly spawned helper; fixed aligned128B masks, no retained pointers.
++    if unsafe{sched_setaffinity(0,std::mem::size_of_val(&mask),mask.as_ptr())}!=0{return Err(format!("cannot pin map helper2: {}",std::io::Error::last_os_error()));}
++    let mut actual=[0u64;16];
++    if unsafe{sched_getaffinity(0,std::mem::size_of_val(&actual),actual.as_mut_ptr())}!=0||actual!=mask{return Err("map helper affinity is not exactly CPU2".into());}
++    let (tid,cpu)=unsafe{(gettid(),sched_getcpu())};if tid<=0||cpu!=2{return Err("map helper identity/CPU verification failed".into());}
++    Ok((tid,cpu,1))
++}
++#[cfg(not(target_os="linux"))]
++fn pin_helper()->Result<(i32,i32,usize),String>{Err("experimental actual-child map requires Linux".into())}
++
++#[cfg(test)]
++#[path="actual_child_map/tests.rs"]
++pub(crate) mod tests;
+diff --git a/src/actual_child_map/tests.rs b/src/actual_child_map/tests.rs
+new file mode 100644
+--- /dev/null
++++ b/src/actual_child_map/tests.rs
+@@ -0,0 +1,151 @@
++use super::*;
++use std::cell::Cell;
++use std::time::{Duration,Instant};
++#[derive(Default)] struct Gate {blocked:bool,entered:bool,panic:bool}
++pub(super) struct Pause {state:Mutex<Gate>,wake:Condvar}
++impl Pause {
++    fn new()->Self{Self{state:Mutex::new(Gate::default()),wake:Condvar::new()}}
++    fn block(&self){let mut s=self.state.lock().unwrap();s.blocked=true;s.entered=false;}
++    fn entered(&self){let mut s=self.state.lock().unwrap();let deadline=Instant::now()+Duration::from_secs(10);
++        while !s.entered {let left=deadline.saturating_duration_since(Instant::now());assert!(!left.is_zero(),"test gate not entered");s=self.wake.wait_timeout(s,left).unwrap().0;}}
++    fn release(&self,panic:bool){let mut s=self.state.lock().unwrap();s.panic=panic;s.blocked=false;self.wake.notify_all();}
++}
++pub(super) struct Gates {pub before_build:Pause,pub before_done:Pause,pub before_ready:Pause}
++impl Gates {pub fn new()->Self{Self{before_build:Pause::new(),before_done:Pause::new(),before_ready:Pause::new()}}}
++pub(super) fn pause(gate:&Pause) {
++    let mut s=gate.state.lock().unwrap();s.entered=true;gate.wake.notify_all();
++    while s.blocked{s=gate.wake.wait(s).unwrap();}
++    let panic=s.panic;drop(s);assert!(!panic,"forced actual-child map worker panic");
++}
++thread_local! {static FORCE:Cell<Option<bool>>=const{Cell::new(None)};}
++pub(crate) fn with_readiness<R>(ready:bool,f:impl FnOnce()->R)->R {
++    struct Restore(Option<bool>);impl Drop for Restore{fn drop(&mut self){FORCE.with(|c|c.set(self.0));}}
++    let _restore=Restore(FORCE.with(|c|c.replace(Some(ready))));f()
++}
++pub(super) fn forced_miss()->bool{FORCE.with(|c|c.get()==Some(false))}
++pub(super) fn prepare_demand(shared:&Shared,id:u64) {
++    if FORCE.with(|c|c.get())!=Some(true){return;}
++    let deadline=Instant::now()+Duration::from_secs(10);
++    // Test-only wait for actual matching publication, never fabricated readiness.
++    while shared.done_id.load(Ordering::Acquire)!=id {
++        assert!(!shared.failed.load(Ordering::Acquire),"worker failed while forcing readiness");
++        assert!(Instant::now()<deadline,"test readiness publication timeout");thread::yield_now();
++    }
++}
++fn position()->Position{Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1").unwrap()}
++fn ready(worker:&mut Worker,ticket:&mut Option<Ticket>)->Influence {
++    let mut scratch=None;with_readiness(true,||worker.take_into(ticket,&mut scratch));scratch.unwrap()
++}
++
++#[test]
++fn actual_child_map_owned_ready_copies_into_scratch_before_reuse() {
++    let mut worker=Worker::start().unwrap();assert!(worker.parked());let saved=worker.activate().unwrap();
++    let position=position();let mut ticket=worker.submit(&position);
++    let map=ready(&mut worker,&mut ticket);assert_eq!(map,Influence::build(&position));
++    assert!(ticket.is_none()&&worker.outstanding.is_none());assert_eq!(worker.stats.used,1);
++    let mut next=position;next.halfmove=1;
++    let mut ticket=worker.submit(&next);let second=ready(&mut worker,&mut ticket);
++    assert_eq!(second,Influence::build(&next));assert_eq!(map,Influence::build(&position));
++    assert_eq!((std::mem::size_of::<Position>(),std::mem::size_of::<Influence>()),(160,128));
++    worker.restore(saved).unwrap();assert!(worker.parked());assert!(worker.report(4,4).contains("\"valid\":true"));
++}
++#[test]
++fn actual_child_map_miss_never_waits_or_frees_running_job() {
++    let mut worker=Worker::start().unwrap();let saved=worker.activate().unwrap();
++    worker.shared.gates.before_build.block();let mut ticket=worker.submit(&position());
++    worker.shared.gates.before_build.entered();let mut scratch=None;
++    worker.take_into(&mut ticket,&mut scratch); // Must return while helper remains blocked.
++    assert!(scratch.is_none()&&ticket.is_none()&&worker.outstanding.is_some());
++    assert!(worker.submit(&position()).is_none());assert_eq!(worker.stats.busy,1);
++    worker.shared.gates.before_build.release(false);worker.restore(saved).unwrap();
++    assert_eq!((worker.stats.submitted,worker.stats.completed,worker.stats.used,worker.stats.discarded,worker.stats.demand_late),(1,1,0,1,1));
++    assert!(worker.report(4,4).contains("\"valid\":true"));
++}
++#[test]
++fn actual_child_map_no_map_and_nested_busy_keep_output_live_until_done() {
++    let mut worker=Worker::start().unwrap();let saved=worker.activate().unwrap();
++    worker.shared.gates.before_done.block();let ticket=worker.submit(&position());
++    worker.shared.gates.before_done.entered();assert!(worker.submit(&position()).is_none());
++    drop(ticket);assert!(worker.submit(&position()).is_none());
++    assert!(worker.outstanding.is_some());assert_eq!(worker.stats.busy,2);
++    worker.shared.gates.before_done.release(false);worker.restore(saved).unwrap();
++    assert_eq!((worker.stats.no_map,worker.stats.used,worker.stats.discarded),(1,0,1));
++    assert!(worker.report(4,4).contains("\"valid\":true"));
++}
++#[test]
++fn actual_child_map_old_token_drop_cannot_clear_new_epoch_or_result() {
++    let mut worker=Worker::start().unwrap();let first=worker.activate().unwrap();
++    let mut ticket=worker.submit(&position());let t=ticket.as_ref().unwrap();
++    // Deliberately stale witness; no production Ticket Clone API exists.
++    let old=Ticket{epoch:t.epoch,id:t.id,registration:Arc::clone(&t.registration),armed:true,_owner:PhantomData};
++    ready(&mut worker,&mut ticket);worker.restore(first).unwrap();
++    let next=worker.activate().unwrap();let mut ticket=worker.submit(&position());
++    let id=ticket.as_ref().unwrap().id;assert!(id>old.id);assert_ne!(ticket.as_ref().unwrap().epoch,old.epoch);
++    drop(old);assert_eq!(worker.registration.id.load(Ordering::Relaxed),id);
++    assert_eq!(worker.registration.reason.load(Ordering::Relaxed),LIVE);
++    ready(&mut worker,&mut ticket);worker.restore(next).unwrap();
++    assert!(worker.report(4,4).contains("\"valid\":true"));
++}
++#[test]
++fn actual_child_map_supplied_map_wins_and_late_output_is_discarded() {
++    let mut worker=Worker::start().unwrap();let saved=worker.activate().unwrap();
++    let mut ticket=worker.submit(&position());let supplied=Influence{profiles:[[19;64];2]};let mut scratch=Some(supplied);
++    worker.take_into(&mut ticket,&mut scratch);assert_eq!(scratch,Some(supplied));assert!(ticket.is_none());
++    worker.restore(saved).unwrap();assert_eq!((worker.stats.used,worker.stats.supplied,worker.stats.discarded),(0,1,1));
++    assert!(worker.report(4,4).contains("\"valid\":true"));
++}
++#[test]
++fn actual_child_map_terminal_failure_joins_without_fabricated_completion() {
++    for output_written in [false,true] {
++        let mut worker=Worker::start().unwrap();let saved=worker.activate().unwrap();
++        let gate=if output_written{&worker.shared.gates.before_ready}else{&worker.shared.gates.before_build};
++        gate.block();let ticket=worker.submit(&position());
++        // Gate selection is used again via Shared to keep no Worker borrow across submit.
++        if output_written{worker.shared.gates.before_ready.entered();}else{worker.shared.gates.before_build.entered();}
++        drop(ticket);
++        if output_written{worker.shared.gates.before_ready.release(true);}else{worker.shared.gates.before_build.release(true);}
++        {let mut c=worker.shared.lock();while !c.exited{c=worker.shared.wake.wait(c).unwrap();}
++            assert_eq!(c.started,1);assert_eq!(c.completed,u64::from(output_written));}
++        assert!(worker.restore(saved).is_err());assert!(worker.joined&&worker.thread.is_none());
++        assert_eq!(worker.stats.completed,0);assert!(worker.activate().is_err());
++        assert!(worker.report(4,4).contains("\"valid\":false"));
++    }
++}
++#[test]
++fn actual_child_map_nested_scope_restore_and_unwind_retire_real_job() {
++    let mut worker=Worker::start().unwrap();let outer=worker.activate().unwrap();let inner=worker.activate().unwrap();
++    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{let _ticket=worker.submit(&position());panic!("body panic");}));
++    assert!(result.is_err());worker.restore(inner).unwrap();assert_eq!(worker.depth,1);
++    worker.restore(outer).unwrap();assert!(worker.parked());assert_eq!((worker.stats.completed,worker.stats.no_map),(1,1));
++    worker.shutdown().unwrap();worker.restore(inner).unwrap();assert_eq!(worker.depth,0);
++    assert!(worker.report(4,4).contains("\"valid\":true"));
++}
++#[test]
++fn actual_child_map_nonwrapping_tickets_and_checked_no_map_accounting_fail_closed() {
++    let mut worker=Worker::start().unwrap();worker.activate().unwrap();worker.next_id=u64::MAX;
++    assert!(worker.submit(&position()).is_none());assert_ne!(worker.errors&EXHAUSTED,0);
++    assert!(worker.shutdown().is_err());
++    let mut value=u64::MAX;let mut errors=0;bump(&mut value,&mut errors);
++    assert_eq!(value,u64::MAX);assert_eq!(errors,EXHAUSTED);
++}
++
++#[test]
++fn actual_child_map_equal_ids_from_another_worker_never_authorize_a_map() {
++    let mut a=Worker::start().unwrap();let mut b=Worker::start().unwrap();a.activate().unwrap();b.activate().unwrap();
++    let mut ta=a.submit(&position());let tb=b.submit(&position());
++    assert_eq!(ta.as_ref().unwrap().id,tb.as_ref().unwrap().id);
++    let mut scratch=None;b.take_into(&mut ta,&mut scratch);assert!(scratch.is_none());assert_ne!(b.errors&IDENTITY,0);
++    drop(tb);let _=a.shutdown();let _=b.shutdown();assert!(a.joined&&b.joined);
++}
++
++#[test]
++fn actual_child_map_output_written_before_done_is_still_a_nonwaiting_miss() {
++    let mut worker=Worker::start().unwrap();let saved=worker.activate().unwrap();
++    worker.shared.gates.before_ready.block();let mut ticket=worker.submit(&position());
++    worker.shared.gates.before_ready.entered();let mut scratch=None;
++    worker.take_into(&mut ticket,&mut scratch);assert!(scratch.is_none());
++    assert_eq!((worker.stats.used,worker.stats.demand_late),(0,1));assert!(worker.outstanding.is_some());
++    assert!(worker.submit(&position()).is_none()); // Output bytes alone cannot free the slot.
++    worker.shared.gates.before_ready.release(false);worker.restore(saved).unwrap();
++    assert_eq!((worker.stats.completed,worker.stats.discarded),(1,1));assert!(worker.report(4,4).contains("\"valid\":true"));
++}
+diff --git a/src/bin/rook2.rs b/src/bin/rook2.rs
+--- a/src/bin/rook2.rs
++++ b/src/bin/rook2.rs
+@@ -71,6 +71,7 @@
+     let mut diagnostic_seed = false;
+     let mut fine_work = false;
+     let mut requested_threads = 1;
++    let mut actual_child_map = false;
+     let mut inspect_threads = false;
+     let mut inspect_color_layout = false;
+     let mut owner_local_inventory = false;
+@@ -88,6 +89,7 @@
+             "--child-preparation=2" => child_budget=Some(2),
+             #[cfg(feature = "child-preparation")]
+             "--child-preparation=4" => child_budget=Some(4),
++            "--experimental-actual-child-map" => actual_child_map = true,
+             "--inspect-threads" => inspect_threads = true,
+             "--inspect-color-layout" => inspect_color_layout = true,
+             "--owner-local-inventory" => owner_local_inventory = true,
+@@ -108,7 +110,8 @@
+         .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
+     session.set_q_owner_local_inventory(q_owner_local_inventory)
+         .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
+-    session.set_threads(requested_threads)
++    if actual_child_map {session.set_experimental_actual_child_map(requested_threads)}
++    else {session.set_threads(requested_threads)}
+         .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
+     #[cfg(feature = "child-preparation")]
+     if let Some(budget)=child_budget {session.set_child_preparation_budget(budget)
+@@ -167,6 +170,11 @@
+             writeln!(file,"{stats}")?;
+         } else {writeln!(errors,"CHILD_PREPARATION_STATS {stats}")?;}
+     }
++    if let Some(path)=std::env::var_os("ROOK2_ACTUAL_CHILD_MAP_REPORT") {
++        let report=session.finish_actual_child_map_report().map_err(Failure::Message)?;
++        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
++        writeln!(file,"{report}")?;
++    }
+     if let Some(path) = std::env::var_os("ROOK2_COLORS_REPORT") {
+         let report = session.finish_colors_report().map_err(Failure::Message)?;
+         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+diff --git a/src/engine.rs b/src/engine.rs
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -33,6 +33,7 @@
+ 
+ pub struct Search<const DIAGNOSTICS: bool = true, H: Host = NoHost> {
+     pub evaluator: Evaluator<DIAGNOSTICS>,
++    pub(crate) actual_child_map: Option<crate::actual_child_map::Worker>,
+     pub config: Config,
+     pub(crate) candidates: Box<[MoveList]>,
+     pub(crate) extension_flags: Box<[[u8; MOVE_CAPACITY]]>,
+@@ -134,8 +135,10 @@
+     #[cfg(feature = "branch-transactions")]
+     pub(crate) fn research_clone(&self) -> Self {
+         assert!(self.timing.is_none() && self.limits.nodes.is_none() && self.control.is_none());
++        assert!(self.actual_child_map.is_none(),"transaction clones never share a map worker");
+         Self {
+             evaluator: self.evaluator.research_clone(),
++            actual_child_map: None,
+             config: self.config,
+             candidates: self.candidates.clone(),
+             extension_flags: self.extension_flags.clone(),
+@@ -205,6 +208,7 @@
+     pub fn new(root: &Position) -> Self {
+         Self {
+             evaluator: Evaluator::new(root),
++            actual_child_map: None,
+             config: Config::default(),
+             candidates: (0..PLIES).map(|_| MoveList::new()).collect(),
+             extension_flags: vec![[0; MOVE_CAPACITY]; PLIES].into_boxed_slice(),
+@@ -236,11 +240,17 @@
+         operation: impl for<'a> FnOnce(ActiveSearch<'a, DIAGNOSTICS, H>) -> R,
+     ) -> R {
+         let mut checkpoint = self.evaluator.full_activation_checkpoint();
++        let mut map_checkpoint = None;
+         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+             // Opening is protected too: even partially awakened readers are
+             // restored through this same original Search after a panic/error.
+             self.evaluator.open_full_activation(&mut checkpoint)
+                 .unwrap_or_else(|error| panic!("FULL worker activation failed: {error}"));
++            if let Some(worker)=self.actual_child_map.as_mut() {
++                map_checkpoint=Some(worker.depth());
++                if self.evaluator.configured_threads()!=3 {worker.invalidate();}
++                worker.activate().unwrap_or_else(|error|panic!("actual-child map activation failed: {error}"));
++            }
+             operation(ActiveSearch { search: self })
+         }));
+         self.clear_geometry_permission();
+@@ -250,6 +260,17 @@
+         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+             self.evaluator.restore_full_activation(checkpoint)
+         }));
++        if let Some(saved)=map_checkpoint {
++            let map_cleanup=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                self.actual_child_map.as_mut().unwrap().restore(saved)
++            }));
++            if !matches!(map_cleanup,Ok(Ok(()))) {
++                let worker=self.actual_child_map.as_mut().unwrap();worker.invalidate();
++                // Preserve the original body/Host result. Cold report is invalid;
++                // all actual input access must still retire before another scope.
++                let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||worker.shutdown()));
++            }
++        }
+         crate::evaluator::finish_activation(result, cleanup)
+     }
+ 
+@@ -330,17 +351,56 @@
+ 
+     /// Positive total request; the research capacity is at most three.
+     pub fn set_threads(&mut self, requested: usize) -> Result<(), String> {
++        if self.actual_child_map.is_some() {
++            if requested==4 {
++                if !self.actual_child_map.as_ref().unwrap().parked(){return Err("actual-child map is active/terminal".into());}
++                return self.evaluator.set_threads(3);
++            }
++            self.actual_child_map.as_mut().unwrap().shutdown()?;
++            self.actual_child_map=None;
++        }
+         self.evaluator.set_threads(requested)
+     }
+ 
+-    pub fn requested_threads(&self) -> usize { self.evaluator.requested_threads() }
+-
+-    pub fn configured_threads(&self) -> usize { self.evaluator.configured_threads() }
++    pub fn requested_threads(&self) -> usize { if self.actual_child_map.is_some(){4}else{self.evaluator.requested_threads()} }
++
++    pub fn configured_threads(&self) -> usize { self.evaluator.configured_threads()+usize::from(self.actual_child_map.is_some()) }
++
++    /// Experimental opt-in only; ordinary modes retain their original cap3.
++    #[doc(hidden)]
++    pub fn set_experimental_actual_child_map(&mut self,requested:usize)->Result<(),String> {
++        if requested!=4{return Err("actual-child map requires explicit --threads=4".into());}
++        if cfg!(any(feature="branch-transactions",feature="child-preparation")) {
++            return Err("actual-child map is unavailable with research transaction/preparation features".into());
++        }
++        if crate::thread_budget::permitted_cpus()?<4{return Err("actual-child map needs four permitted CPUs".into());}
++        if let Some(worker)=self.actual_child_map.as_ref(){
++            if !worker.parked(){return Err("actual-child map is active/terminal".into());}
++            return self.evaluator.set_threads(3);
++        }
++        let mut replacement=crate::actual_child_map::Worker::start()?;
++        if let Err(error)=self.evaluator.set_threads(3){let _=replacement.shutdown();return Err(error);}
++        self.actual_child_map=Some(replacement);Ok(())
++    }
++
++    #[doc(hidden)]
++    pub fn finish_actual_child_map_report(&mut self)->String {
++        let (requested,configured)=(self.requested_threads(),self.configured_threads());
++        let work=self.work();
++        let mut report=self.actual_child_map.as_mut().map_or_else(
++            ||"{\"schema\":\"rook2-actual-child-map-v1\",\"enabled\":false}".into(),|w|w.report(requested,configured));
++        assert_eq!(report.pop(),Some('}'));
++        report.push_str(&format!(",\"owner_pid\":{},\"native_work\":{{\"N\":{},\"R\":{}}}}}",
++            std::process::id(),work.charged_search_units,work.charged_relation_queries));
++        report
++    }
+ 
+     /// Transfer reusable storage; changing a host neither clones nor allocates search buffers.
+     pub fn map_host<N: Host>(self, host: N) -> (Search<DIAGNOSTICS, N>, H) {
++        assert!(self.actual_child_map.as_ref().is_none_or(|w|w.parked()||w.joined()),"host conversion requires actual map retirement");
+         let Self {
+             evaluator,
++            actual_child_map,
+             config,
+             candidates,
+             extension_flags,
+@@ -360,6 +420,7 @@
+         (
+             Search {
+                 evaluator,
++                actual_child_map,
+                 config,
+                 candidates,
+                 extension_flags,
+@@ -438,3 +499,27 @@
+ #[cfg(test)]
+ #[path = "engine/geometry_tests.rs"]
+ mod geometry_tests;
++
++#[cfg(test)]
++mod actual_child_map_tests {
++    use super::*;
++    const START:&str="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++    #[test]
++    fn actual_child_map_default_legacy_cap_and_explicit_four_thread_admission() {
++        let position=Position::from_fen(START).unwrap();let mut search=Search::<true>::new(&position);
++        assert_eq!((search.requested_threads(),search.configured_threads()),(1,1));
++        search.set_threads(4).unwrap();assert_eq!((search.requested_threads(),search.configured_threads()),(4,3));
++        assert!(search.actual_child_map.is_none());assert!(search.set_experimental_actual_child_map(3).is_err());
++        if cfg!(any(feature="branch-transactions",feature="child-preparation")) {
++            assert!(search.set_experimental_actual_child_map(4).is_err());assert!(search.actual_child_map.is_none());
++        } else {
++            search.set_experimental_actual_child_map(4).unwrap();assert_eq!((search.requested_threads(),search.configured_threads()),(4,4));
++            assert_eq!(search.evaluator.configured_threads(),3);let tid=search.actual_child_map.as_ref().unwrap().helper_tid();
++            search.config.tts_bytes=65536;search.ensure_table().unwrap();search.config.tts_bytes=131072;search.ensure_table().unwrap();
++            assert_eq!(search.actual_child_map.as_ref().unwrap().helper_tid(),tid);
++            let (search,_)=search.map_host(NoHost);let (mut search,_)=search.map_host(NoHost);
++            assert_eq!(search.actual_child_map.as_ref().unwrap().helper_tid(),tid);assert_eq!(search.configured_threads(),4);
++            search.set_threads(3).unwrap();assert_eq!((search.requested_threads(),search.configured_threads()),(3,3));assert!(search.actual_child_map.is_none());
++        }
++    }
++}
+diff --git a/src/evaluator.rs b/src/evaluator.rs
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -689,6 +689,25 @@
+             }
+         }
+         scratch.as_ref().unwrap()
++    }
++
++    pub(crate) fn ensure_influence_for_actual_main<'a>(
++        &mut self,position:&Position,scratch:&'a mut Option<Influence>,coherent:bool,
++        worker:Option<&mut crate::actual_child_map::Worker>,ticket:&mut Option<crate::actual_child_map::Ticket>,
++    )->&'a Influence {
++        if scratch.is_some() {
++            if let Some(worker)=worker {worker.take_into(ticket,scratch);} else {ticket.take();}
++            return scratch.as_ref().unwrap();
++        }
++        if !coherent||cfg!(any(feature="branch-transactions",feature="child-preparation")) {
++            ticket.take();return self.ensure_influence_for_search(position,scratch,coherent);
++        }
++        if let Some(worker)=worker {worker.take_into(ticket,scratch);}
++        if scratch.is_some() {
++            // A logical scratch-None creation, exactly like the original local path.
++            if DIAGNOSTICS {self.stats.influence_builds+=1;}
++            scratch.as_ref().unwrap()
++        } else {self.ensure_influence_for_search(position,scratch,coherent)}
+     }
+ 
+     pub fn full(&mut self, node: &mut Node, influence: &Influence, in_check: bool) -> Evaluation {
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,6 +6,7 @@
+ 
+ pub mod activity;
+ mod attacks;
++mod actual_child_map;
+ pub mod clock;
+ pub mod development;
+ pub mod endgame;
+diff --git a/src/ordinary.rs b/src/ordinary.rs
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -711,6 +711,14 @@
+         request: Request,
+         previous: Predecessor<'_>,
+     ) -> Result<i32, Stopped> {
++        self.visit_ordinary_actual_main::<ALLOW_IIO>(node,history,request,previous,None)
++    }
++
++    fn visit_ordinary_actual_main<const ALLOW_IIO:bool>(
++        &mut self,node:&mut Node,history:&mut SearchHistory,request:Request,previous:Predecessor<'_>,
++        mut ticket:Option<crate::actual_child_map::Ticket>,
++    )->Result<i32,Stopped> {
++        let returned=(|| {
+         let p = request.ply;
+         let target = p as i32 + request.depth;
+         if policy::quiescence_handoff(request.depth, p, self.config.maximum_depth) {
+@@ -792,7 +800,7 @@
+                     .movement
+                     .is_some_and(|m| quiescence_policy::capture_exception(previous.position, &m)),
+             ) {
+-                let map = self.evaluator.ensure_influence_for_search(&position, &mut scratch, coherent_geometry);
++                let map = self.evaluator.ensure_influence_for_actual_main(&position, &mut scratch, coherent_geometry, self.actual_child_map.as_mut(), &mut ticket);
+                 if !policy::king_pressure(&position, previous.influence, map) {
+                     let trial = adjusted - self.threat(node, map);
+                     if trial >= request.upper {
+@@ -805,7 +813,7 @@
+                 }
+             }
+         }
+-        let map = self.evaluator.ensure_influence_for_search(&position, &mut scratch, coherent_geometry);
++        let map = self.evaluator.ensure_influence_for_actual_main(&position, &mut scratch, coherent_geometry, self.actual_child_map.as_mut(), &mut ticket);
+         let (evaluation, inventory_prepared) = self.evaluator.full_ordinary_inventory(
+             node, map, checked, coherent_geometry, &mut self.candidates[p],
+         );
+@@ -1028,6 +1036,9 @@
+                 estimate.unwrap()
+             } else {
+                 let mut child = node.child(&self.evaluator.root, movement);
++                let ticket=if !policy::quiescence_handoff(depth,p+1,self.config.maximum_depth)&&self.geometry_permission() {
++                    self.actual_child_map.as_mut().and_then(|worker|worker.submit(&child.position))
++                } else {None};
+                 let inherited = child.retained;
+                 let predecessor = Predecessor {
+                     movement: Some(movement),
+@@ -1057,7 +1068,7 @@
+                 if DIAGNOSTICS {
+                     self.stats.children += 1;
+                 }
+-                let returned = self.visit_ordinary_impl::<ALLOW_IIO>(&mut child, history, child_request, predecessor);
++                let returned = self.visit_ordinary_actual_main::<ALLOW_IIO>(&mut child, history, child_request, predecessor,ticket);
+                 let returned = match returned {
+                     Ok(value) => Ok(-value),
+                     Err(stop) => Err(stop),
+@@ -1125,6 +1136,9 @@
+         }
+         self.store_ordinary(query, best, preferred, quiet_checked, true);
+         Ok(best)
++        })();
++        drop(ticket); // No per-frame drain; an abandoned owned job may outlive this frame.
++        returned
+     }
+ 
+     fn ordering_phase<const ALLOW_IIO: bool>(
+@@ -1233,3 +1247,7 @@
+ #[cfg(test)]
+ #[path = "ordinary/owner_inventory_tests.rs"]
+ mod owner_inventory_tests;
++
++#[cfg(test)]
++#[path="ordinary/actual_child_map_tests.rs"]
++mod actual_child_map_tests;
+diff --git a/src/ordinary/actual_child_map_tests.rs b/src/ordinary/actual_child_map_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/src/ordinary/actual_child_map_tests.rs
+@@ -0,0 +1,124 @@
++use super::*;
++use crate::actual_child_map::tests::with_readiness;
++const START:&str="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++#[cfg(not(any(feature="branch-transactions",feature="child-preparation")))]
++fn fixed<const D:bool>(fen:&str,enabled:bool,ready:bool)->(Outcome,Search<D>,SearchHistory) {
++    let position=Position::from_fen(fen).unwrap();let mut search=Search::<D>::new(&position);
++    search.config.tts_bytes=65536;search.evaluator.set_owner_local_inventory(true).unwrap();
++    search.evaluator.set_q_owner_local_inventory(true).unwrap();
++    if enabled{search.set_experimental_actual_child_map(4).unwrap();}else{search.set_threads(3).unwrap();}
++    let mut history=SearchHistory::new(&position);
++    let out=with_readiness(ready,||search.run_iterations(position,&mut history,3,Limits::default())).unwrap();
++    (out,search,history)
++}
++#[cfg(not(any(feature="branch-transactions",feature="child-preparation")))]
++fn equal<const D:bool>(fen:&str,ready:bool) {
++    let (expected,base,history)=fixed::<D>(fen,false,ready);let (actual,mut search,other)=fixed::<D>(fen,true,ready);
++    assert_eq!((history.search_ply(),other.search_ply()),(0,0));
++    assert_eq!((&actual.initial_candidates,actual.score,&actual.pv,actual.work,actual.stats,actual.evaluations),
++        (&expected.initial_candidates,expected.score,&expected.pv,expected.work,expected.stats,expected.evaluations));
++    assert_eq!(actual.iterations.len(),expected.iterations.len());
++    for (a,b) in actual.iterations.iter().zip(&expected.iterations) {
++        assert_eq!((&a.candidates,&a.steps,a.score,&a.pv,a.work),(&b.candidates,&b.steps,b.score,&b.pv,b.work));
++    }
++    assert_eq!(search.learning.history,base.learning.history);assert_eq!(search.learning.killers,base.learning.killers);
++    assert_eq!(search.learning.total,base.learning.total);assert_eq!(search.extension_flags,base.extension_flags);
++    for (a,b) in search.candidates.iter().zip(base.candidates.iter()){assert_eq!(a.as_slice(),b.as_slice());}
++    let worker=search.actual_child_map.as_ref().unwrap();let stats=worker.stats();
++    assert!(stats.submitted>0);if ready{assert!(stats.used>0);}else{assert_eq!(stats.used,0);assert!(stats.demand_late>0);}
++    assert!(worker.parked());assert!(search.finish_actual_child_map_report().contains("\"valid\":true"));
++}
++#[test]
++#[cfg(not(any(feature="branch-transactions",feature="child-preparation")))]
++fn actual_child_map_real_recursion_forced_ready_and_miss_preserve_search() {
++    for ready in [false,true] {equal::<true>(START,ready);equal::<false>(START,ready);}
++}
++#[test]
++#[cfg(not(any(feature="branch-transactions",feature="child-preparation")))]
++fn actual_child_map_special_children_and_searches_preserve_native_maps_and_effects() {
++    for (fen,token) in [
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1","e1g1"),
++        ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1","e5d6"),
++        ("4k3/P7/8/8/8/8/8/4K3 w - - 0 1","a7a8q"),
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1","a1a8"),
++    ] {
++        let position=Position::from_fen(fen).unwrap();let evaluator=crate::evaluator::Evaluator::<true>::new(&position);
++        let root=Node::root(position,&evaluator.root);let mut legal=crate::movegen::MoveList::new();movegen::generate_legal(&position,&mut legal);
++        let movement=*legal.as_slice().iter().find(|m|m.to_string()==token).unwrap();let child=root.child(&evaluator.root,movement);
++        assert!(child.position.validate().is_ok());if token=="a1a8"{assert_eq!(child.position.rights,10);}
++        let mut worker=crate::actual_child_map::Worker::start().unwrap();let saved=worker.activate().unwrap();
++        let mut ticket=worker.submit(&child.position);let mut scratch=None;
++        with_readiness(true,||worker.take_into(&mut ticket,&mut scratch));
++        assert_eq!(scratch,Some(Influence::build(&child.position)));worker.restore(saved).unwrap();
++        assert!(worker.report(4,4).contains("\"valid\":true"));
++        equal::<true>(fen,true);
++    }
++}
++#[test]
++#[cfg(not(any(feature="branch-transactions",feature="child-preparation")))]
++fn actual_child_map_real_early_tt_draw_charge_returns_discard_without_demand() {
++    for path in 0..3 {
++        let fen=if path==1 {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 100 1"}else{START};
++        let position=Position::from_fen(fen).unwrap();let mut search=Search::<true>::new(&position);
++        search.config.tts_bytes=65536;search.ensure_table().unwrap();search.bind_geometry_permission(&position);
++        let (root,map)=search.prepare_root_with_influence(position);
++        search.set_experimental_actual_child_map(4).unwrap();
++        let mut legal=MoveList::new();movegen::generate_legal(&position,&mut legal);
++        let movement=*legal.as_slice().iter().find(|m|m.to_string()=="b1c3").unwrap();let mut child=root.child(&search.evaluator.root,movement);
++        let mut history=SearchHistory::new(&position);history.push(&child.position,Some(movement));
++        search.begin_owned_sequence(Limits{nodes:if path==0{Some(0)}else{None}});
++        if path==2 {let table=search.remembered.as_mut().unwrap();table.store(Store{query:Query{group:table.group_for(&child.position),identity:child.position.secondary,
++            ply:1,target:2,lower:-10000,upper:10000},score:123,move_hint:None,quiet_mate_checked:false,mark_depth:true});}
++        let saved=search.actual_child_map.as_mut().unwrap().activate().unwrap();
++        let ticket=search.actual_child_map.as_mut().unwrap().submit(&child.position);
++        let returned=search.visit_ordinary_actual_main::<true>(&mut child,&mut history,Request{ply:1,depth:1,lower:-10000,
++            upper:if path==2{123}else{10000},previous_extension:0,iteration:2,checked:None},
++            Predecessor{position:&position,influence:&map,checked:false,movement:Some(movement)},ticket);
++        assert_eq!(returned,match path{0=>Err(Stopped::NodeLimit(0)),1=>Ok(0),_=>Ok(123)});
++        search.actual_child_map.as_mut().unwrap().restore(saved).unwrap();
++        let stats=search.actual_child_map.as_ref().unwrap().stats();assert_eq!((stats.submitted,stats.used,stats.no_map),(1,0,1));
++        assert_eq!(search.evaluator.stats.influence_builds,0);assert_eq!(history.search_ply(),1);history.pop();assert_eq!(history.search_ply(),0);
++        assert!(search.finish_actual_child_map_report().contains("\"valid\":true"));
++    }
++}
++#[test]
++fn actual_child_map_native_handoff_gate_excludes_q_ply_and_max_depth() {
++    assert!(policy::quiescence_handoff(0,1,99));assert!(policy::quiescence_handoff(2,63,99));
++    assert!(policy::quiescence_handoff(2,3,3));assert!(!policy::quiescence_handoff(1,1,99));
++    let position=Position::from_fen(START).unwrap();let mut search=Search::<true>::new(&position);
++    let mut scratch=None;let mut ticket=None;
++    let map=*search.evaluator.ensure_influence_for_actual_main(&position,&mut scratch,false,None,&mut ticket);
++    assert_eq!(map,Influence::build(&position));assert_eq!(search.evaluator.stats.influence_builds,1);
++    let supplied=Influence{profiles:[[11;64];2]};let mut scratch=Some(supplied);
++    assert_eq!(*search.evaluator.ensure_influence_for_actual_main(&position,&mut scratch,false,None,&mut ticket),supplied);
++    assert_eq!(search.evaluator.stats.influence_builds,1);assert!(search.actual_child_map.is_none());
++}
++
++#[test]
++#[cfg(not(any(feature="branch-transactions",feature="child-preparation")))]
++fn actual_child_map_real_q_entry_does_not_submit_a_job() {
++    let position=Position::from_fen(START).unwrap();let mut search=Search::<true>::new(&position);
++    search.config.tts_bytes=65536;search.set_experimental_actual_child_map(4).unwrap();
++    let mut history=SearchHistory::new(&position);let result=search.run_iterations(position,&mut history,1,Limits::default()).unwrap();
++    assert!(result.work.charged_search_units>0);assert_eq!(history.search_ply(),0);
++    let stats=search.actual_child_map.as_ref().unwrap().stats();assert_eq!((stats.eligible,stats.submitted),(0,0));
++    assert!(search.finish_actual_child_map_report().contains("\"valid\":true"));
++}
++#[test]
++fn actual_child_map_actual_ensure_preserves_some_none_and_feature_fallback_charges() {
++    let position=Position::from_fen(START).unwrap();let mut evaluator=crate::evaluator::Evaluator::<true>::new(&position);
++    let mut worker=crate::actual_child_map::Worker::start().unwrap();let saved=worker.activate().unwrap();
++    let mut ticket=worker.submit(&position);let mut scratch=None;
++    let map=with_readiness(true,||*evaluator.ensure_influence_for_actual_main(&position,&mut scratch,true,Some(&mut worker),&mut ticket));
++    assert_eq!(map,Influence::build(&position));assert_eq!(evaluator.stats.influence_builds,1);
++    assert_eq!(worker.stats().used,if cfg!(any(feature="branch-transactions",feature="child-preparation")){0}else{1});
++    let map=*evaluator.ensure_influence_for_actual_main(&position,&mut scratch,true,Some(&mut worker),&mut ticket);
++    assert_eq!(map,Influence::build(&position));assert_eq!(evaluator.stats.influence_builds,1);
++    worker.restore(saved).unwrap();assert!(worker.report(4,4).contains("\"valid\":true"));
++    // A public/custom caller never acquires coherent authority from a ticket.
++    let mut worker=crate::actual_child_map::Worker::start().unwrap();let saved=worker.activate().unwrap();
++    let mut ticket=worker.submit(&position);let mut scratch=None;
++    let map=*evaluator.ensure_influence_for_actual_main(&position,&mut scratch,false,Some(&mut worker),&mut ticket);
++    assert_eq!(map,Influence::build(&position));assert_eq!(evaluator.stats.influence_builds,2);assert_eq!(worker.stats().used,0);
++    worker.restore(saved).unwrap();assert!(worker.report(4,4).contains("\"valid\":true"));
++}
+diff --git a/src/session.rs b/src/session.rs
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -140,6 +140,16 @@
+     pub fn set_threads(&mut self, requested: usize) -> Result<(), String> {
+         self.search.as_mut().ok_or("search is currently active")?
+             .set_threads(requested)
++    }
++
++    #[doc(hidden)]
++    pub fn set_experimental_actual_child_map(&mut self,requested:usize)->Result<(),String> {
++        self.search.as_mut().ok_or("search is currently active")?.set_experimental_actual_child_map(requested)
++    }
++
++    #[doc(hidden)]
++    pub fn finish_actual_child_map_report(&mut self)->Result<String,String> {
++        Ok(self.search.as_mut().ok_or("search is currently active")?.finish_actual_child_map_report())
+     }
+ 
+     pub fn set_owner_local_inventory(&mut self, enabled: bool) -> Result<(), String> {
+@@ -902,3 +912,58 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod actual_child_map_tests {
++    use super::*;
++    #[test]
++    fn actual_child_map_session_rejects_active_configuration_and_keeps_host_owner() {
++        let mut session=Session::<false>::default();let original=session.search.take().unwrap();
++        assert!(session.set_experimental_actual_child_map(4).is_err());session.search=Some(original);
++        if cfg!(any(feature="branch-transactions",feature="child-preparation")) {
++            assert!(session.set_experimental_actual_child_map(4).is_err());
++        } else {
++            session.set_experimental_actual_child_map(4).unwrap();assert_eq!(session.configured_threads().unwrap(),4);
++            let original=session.search.take().unwrap();let tid=original.actual_child_map.as_ref().unwrap().helper_tid();
++            let (hosted,_)=original.map_host(crate::host::NoHost);let (original,_)=hosted.map_host(crate::host::NoHost);
++            assert_eq!(original.actual_child_map.as_ref().unwrap().helper_tid(),tid);session.search=Some(original);
++            assert!(session.finish_actual_child_map_report().unwrap().contains("\"valid\":true"));
++        }
++    }
++    #[derive(Debug)] struct StopHost {kind:u8,polls:usize,records:Vec<crate::host::Record>}
++    impl crate::host::Host for StopHost {
++        fn command(&mut self)->std::io::Result<Option<crate::host::Command>> {
++            self.polls+=1;
++            match self.kind {0=>Ok(Some(crate::host::Command::Finish)),1=>Ok(Some(crate::host::Command::Abort)),
++                _=>Err(std::io::Error::from(std::io::ErrorKind::Other))}
++        }
++        fn publish(&mut self,record:crate::host::Record)->std::io::Result<()> {self.records.push(record);Ok(())}
++    }
++    #[test]
++    #[cfg(not(any(feature="branch-transactions",feature="child-preparation")))]
++    fn actual_child_map_live_host_stop_abort_and_io_keep_captures_and_work_exact() {
++        for kind in 0..3 {
++            let mut baseline=Session::<true>::default();baseline.set_threads(3).unwrap();
++            let mut candidate=Session::<true>::default();candidate.set_experimental_actual_child_map(4).unwrap();
++            let host=||StopHost{kind,polls:0,records:Vec::new()};
++            let (a,ha)=baseline.go_live(host(),0,Limits{nodes:Some(8192)},62,true);
++            let (b,hb)=crate::actual_child_map::tests::with_readiness(false,||candidate.go_live(host(),0,Limits{nodes:Some(8192)},62,true));
++            assert!(ha.polls>0);assert_eq!(ha.polls,hb.polls);assert_eq!(ha.records,hb.records);
++            match (a,b) {
++                (Ok(a),Ok(b))=>{
++                    assert_eq!((a.seed,a.entry_clock,a.allowance,a.game_result),(b.seed,b.entry_clock,b.allowance,b.game_result));
++                    assert_eq!(a.events,b.events);
++                    assert_eq!((&a.outcome.initial_candidates,&a.outcome.iterations,&a.outcome.checks,&a.outcome.stop,&a.outcome.result,
++                        &a.outcome.publications,a.outcome.ledger,a.outcome.stats,a.outcome.evaluations),
++                        (&b.outcome.initial_candidates,&b.outcome.iterations,&b.outcome.checks,&b.outcome.stop,&b.outcome.result,
++                        &b.outcome.publications,b.outcome.ledger,b.outcome.stats,b.outcome.evaluations));
++                },
++                (Err(a),Err(b))=>assert_eq!(format!("{a:?}"),format!("{b:?}")),
++                _=>panic!("actual-child map changed Host result"),
++            }
++            assert_eq!(baseline.search.as_ref().unwrap().work(),candidate.search.as_ref().unwrap().work());
++            assert!(candidate.search.as_ref().unwrap().timing.is_none());
++            assert!(candidate.finish_actual_child_map_report().unwrap().contains("\"valid\":true"));
++        }
++    }
++}
