@@ -187,3 +187,15 @@ for this documentation/administrative cleanup.
 Subsequent [storage compaction](experiments/multicore-feasibility/research-closeout/storage.md)
 keeps source/reports in place and moves expanded Cargo build products into one
 verified archive with exact restoration instructions. Research has since resumed.
+
+
+The [paired Q reply-cost observation](experiments/multicore-feasibility/q-reply-lookahead-cost/report.md)
+is closed and this lookahead policy is parked. All12 controls and both exact
+original searches passed, without repairs or retries. Raw instrumented existing
+probe work expands to47.034/75.461ns per proposed selection on35/43 before any
+producer/transport cost. This does not establish readiness, a strict saving bound,
+or a current-PGO-image percentage. No fourth worker was built. The distinct
+[cache-peer fourth-thread reserve](docs/research/full-cache-peer-four.md) has a bounded isolated source implementation selected: retain both color helpers,
+add one demanded pawn/cache producer and preserve color-only inventory readiness.
+No new native lane has begun. Retained images
+and main remain unchanged.
