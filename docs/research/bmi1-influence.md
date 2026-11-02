@@ -1,0 +1,38 @@
+# BMI1 coherent Influence: selected source prototype
+
+2026-11-02, imp2. Source/existing-image review; no new build or timing.
+The exact75-input research source,42135 generic and450e checked PGO artifact
+remain preserved. Parked lazy77 is not the starting point.
+
+The current builder has concrete lowbit and prefix-mask arithmetic on the
+coordinator: retained42135 uses MOV/NEG/AND and LEA−1/OR/AND near295f8–2960a.
+Its highest-bit calculation already uses BSR at29678. Guest metadata advertises
+BMI1 on all16 vCPUs. This supports a lowering discriminator; it establishes no
+speedup or current-image cost fraction. The earlier POPCNT rejection examined
+a different operation.
+
+Select one isolated **BMI1-only** builder specialization. Retain one numerical
+body, all source multiplicity, xray/pawn-stop/carry rules and complete-map ABI.
+Do not enable LZCNT merely because it is available: BSR is already appropriate
+for highest-bit selection. Prefer compiler instruction selection first; no
+explicit intrinsic rewrite, per-ray dispatch or broader ISA survey is selected.
+
+A private safe function pointer is selected once at Evaluator construction.
+The study-only cold environment selector ROOK2_INFLUENCE_ISA=generic|bmi1
+defaults to generic and retains generic fallback when BMI1 is unavailable.
+Only the original coherent scratch-None producer uses it; supplied maps and
+public scalar/diagnostic authority, logical demand charges, worker graph and
+all numerical bodies retain their boundaries. No per-map feature detection or
+new product CLI is needed. The pointer call, added field/layout and code size
+are real costs to include in a later matching control.
+
+Next: isolated source/proof and proportionate numerical controls, then a
+separately frozen compile/test/actual-lowering gate. Useful BLSI/BLSMSK/ANDN
+substitutions must reach the actual builder, with no outlined-generic detour or
+extra return-copy defeat. Existing BSR is not a promised LZCNT gain. No timing,
+PGO, adoption or automatic follow-on is selected before that evidence.
+
+Independent source/image assessment: /home/legolas/agent-memos/imp2-influence-bmi-lzcnt-assessment-20261102.md
+SHA256 `f9e19d3dfe0b9773c830074ed8da6fd8b63941cd8876cf2a8d4e9e89e196cc7a`. It recommended BMI1/LZCNT together;
+the owner narrows the selected prototype to BMI1 because the concrete opportunity
+is lowbit/prefix-mask arithmetic, while highest-bit is already lowered to BSR.

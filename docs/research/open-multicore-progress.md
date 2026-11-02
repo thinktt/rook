@@ -42,6 +42,12 @@ in mode4, with every four-thread case median slower. Park exactsource77 without
 PGO/retune; no timing sets are pooled and no universal lazy-map rejection follows.
 Existing checked images and research-source integration remain unchanged.
 
+The next [source-only BMI1 prototype](bmi1-influence.md) targets existing
+coordinator lowbit/prefix-mask sequences in coherent Influence. It preserves one
+numerical body and portable fallback, selects once per evaluator, and requires
+actual lowering/numerical evidence before timing. Highest-bit already uses BSR;
+no LZCNT benefit, hardware speedup or broader ISA/worker redesign is assumed.
+
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers
 compute independent color Activity/opposite-Shelter chains at actual FULL demand.
