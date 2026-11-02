@@ -18,7 +18,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Latest completed lane | [Checker own-PGO/full54](experiments/multicore-feasibility/q-checker-handoff-own-pgo/report.md): all 324 training and 540 comparison lives passed the saved-data audit |
-| Next direction | Test the modest full54 result's repeatability and investigate useful work beyond three threads; a Q reply-lookahead count is prepared source-only, with no worker built |
+| Next direction | [Exact-image mirrored repeat](experiments/multicore-feasibility/q-checker-handoff-repeat/plan.md), then a bounded [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/plan.md) as a fourth-helper opportunity filter; no worker built |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
