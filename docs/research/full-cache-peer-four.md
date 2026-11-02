@@ -41,3 +41,30 @@ Evidence: [reversed2](../../experiments/multicore-feasibility/reversed-full/repo
 [raw4](../../experiments/multicore-feasibility/type-disjoint-four/README.md),
 [inventory4](../../experiments/multicore-feasibility/epoch-inventory-four/report.md),
 and the closed entry-borrow full54 readiness rows in its external `reconciled.json`.
+
+
+## Selected bounded implementation after paired Q-cost closure
+
+The paired Q probe-cost study is parked at1e9795cd. Select one isolated generic
+cache-peer4 comparison rather than another inventory observer. The adviser found
+no concrete reason to reject the demanded graph; his bounded critique is
+`/home/legolas/agent-memos/imp2-lead-to-imp2-cache-peer-four-20261102.md`.
+This selection is an experiment, not a speed, adoption or qualification claim.
+
+Use the retained entry-borrow source71 as the new source base; its three Q borrow
+changes do not alter the pawn/color chain reviewed above. Preserve existing
+modes1/2/3 and isolate a copied three-reader epoch worker for mode4. This temporary
+transport duplication is research debt. Freeze the existing COLOR-PAIR-ONLY
+inventory readiness predicate; final completion and input reuse require ALL THREE
+readers. No ambiguous remote selection is retried locally. Preserve/recover the
+actual cache, or make the evaluator explicitly unusable if recovery fails.
+
+One generic image will compare new1/new3/new4 against preserved genericfa49 modes1/3
+on original35/08/43, one warmup and three measured observations per cell, then one
+idle check per configuration (60+5 lives). All configurations request both hooks
+and prefetch. Owner14/colors6,4/pawn2; housekeeping0–1,8–13. Price complete refactor,
+mode3 drift, all-thread CPU and memory. Preserved images cannot supply a new cold
+final-N/R ledger; retain strict original post/work projections and focused actual
+N/R controls without pretending those are an independent workload ledger. No
+native run has started at this recommendation checkpoint; source/proof/controls
+and bounded tools are being prepared in the isolated experiment directory.
