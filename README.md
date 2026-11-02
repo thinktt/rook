@@ -29,6 +29,12 @@ saved-auditor CPU-mask failure remains recorded alongside the passing corrected
 read-only audit, with no native/merge repeat. The prior three-thread options below
 remain preserved and remain the reference for three-thread use.
 
+A [paired12-game cost study](experiments/multicore-feasibility/full-cache-peer-four-game-cost/report.md)
+measured564.645295s versus569.851016s whole-native wall: four threads saved0.914%
+at32.106% more CPU, with10/12 games faster. Main and Openings improved; Switching
+was effectively flat. These lifetime measurements have different boundaries and
+workload from the54-case search timings and are not pooled with qualification.
+
 The [exact75-input source integration](experiments/multicore-feasibility/cache-peer-research-integration/README.md)
 is now this research worktree's engine source. Default execution remains one
 thread; four-thread use is opt-in with `--threads=4 --owner-local-inventory

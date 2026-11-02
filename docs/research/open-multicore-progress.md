@@ -21,6 +21,14 @@ Exact75-input source03 integration into the research worktree is complete,
 preserving default1/opt-in flags and the checked ELF as a separate artifact. Main/release
 are unchanged; external acceptance and production/performance qualification remain open.
 
+The subsequent [paired12-game cost study](../../experiments/multicore-feasibility/full-cache-peer-four-game-cost/report.md)
+records564.645295s versus569.851016s whole-native wall (−0.914%), with32.106%
+more CPU and10/12 games faster. Switching is effectively flat; its largest loss
+is switching-000 (+1.788s). All24 lives/1264searches/11602posts pass, without a
+new build or observer. This reinforces an opt-in four-thread option with a
+substantial CPU tradeoff, not universal scaling; endpoints/workloads differ from
+the54-case search comparisons and qualification timings remain unpooled.
+
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers
 compute independent color Activity/opposite-Shelter chains at actual FULL demand.
