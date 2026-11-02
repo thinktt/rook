@@ -4,9 +4,13 @@ The isolated source77 prototype now passes its
 [first compile/test/generic admission](../../experiments/multicore-feasibility/lazy-color-influence-admission/report.md):
 332 default plus8 feature passes, one normal ignored test, and generic644a.
 Actual enabled tests omit one row in the conditional FAST witness and preserve
-work/state in18 ON/OFF search pairs. No timing has run. Lowering adds real
-common-path calls/copies, so one unchanged matched generic screen is selected;
-canonical75 and checked450e remain untouched. The earlier source/evidence
+work/state in18 ON/OFF search pairs. The first timing screen is contended and
+performance-inconclusive. The unchanged
+[exclusive repeat](../../experiments/multicore-feasibility/lazy-color-influence-screen-repeat/report.md)
+passes72 lives/840 posts/36 CPU guards, but ON/OFF search wall rises0.255% in
+mode1 and0.595% in mode4; every four-thread case median is slower. Park exact77
+without PGO or retune. Lowering adds real common-path calls/copies; these timings
+do not isolate their cost. Canonical75 and checked450e remain untouched. The earlier source/evidence
 assessment below is historical rationale, not measured acceleration.
 
 The preferred reserve is now lazy **whole-color rows**, rather than per-byte

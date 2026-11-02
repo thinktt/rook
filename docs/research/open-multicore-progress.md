@@ -34,10 +34,13 @@ passes all72 behavioral/lifecycle lives and audits, but its timing is inconclusi
 Imp2 missed another guest qualification running on CPU14 during preflight; the
 post-run ownership/process observation cannot reconstruct exact per-life stolen
 CPU. Preserve its raw data without a feature gain/loss or park decision. Imp3
-has confirmed terminal release of14/2/4/6. One unchanged separate72-life repeat
-is selected after exclusive preflight, with a prospective mode1 whole-CPU/wall
-rejection below0.80; no sample filtering, individual retry or pooling. Existing
-checked images and research-source integration remain unchanged.
+has confirmed terminal release of14/2/4/6. The subsequent unchanged
+[exclusive repeat](../../experiments/multicore-feasibility/lazy-color-influence-screen-repeat/report.md)
+passes72 lives/840 posts, all36 CPU/wall guards (minimum0.981), and both saved
+audits by262.772s of600. Lazy ON/OFF search wall rises0.255% in mode1 and0.595%
+in mode4, with every four-thread case median slower. Park exactsource77 without
+PGO/retune; no timing sets are pooled and no universal lazy-map rejection follows.
+Existing checked images and research-source integration remain unchanged.
 
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers
