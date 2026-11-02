@@ -60,3 +60,19 @@ Source references are the retained owner-phase snapshot and current
 `/home/legolas/rook2-experiments/workspaces/q-entry-position-borrow-20261102-01`.
 One Sol reader and parent source checks support this reserve; no current assembly
 or measured acceleration claim follows.
+
+A subsequent source-only extraction review on cache-peer source03 found no
+necessary duplicate plane accumulation or large input copy. Native color
+producers could supply either a scalar row or final eight BitSums planes, with
+exact byte queries before consuming those same planes for full materialization.
+However, a successful FAST exit must inspect every valid king neighbor and
+every own nonking square for enemy bytes. The pressure predicate's early true
+return leads to FULL, so it supplies no successful-path short-circuit saving.
+Repeated eight-plane gathers can exceed the existing twelve-swap/SSE2 bulk
+transpose cost; failed FAST trials pay queries plus materialization. Avoiding
+own-color accumulation is the plausible favorable case, with current occurrence
+and cost still unknown. Keep this as an unimplemented reserve while qualifying
+the repeated four-thread result. No census or native trial is selected.
+
+Concrete extraction and source pins:
+[reader memo](/home/legolas/agent-memos/imp2-staged-influence-concrete-design-20261102.md).
