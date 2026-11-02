@@ -1,0 +1,2357 @@
+--- /dev/null
++++ b/src/cache_peer_worker.rs
+@@ -0,0 +1,1266 @@
++//! Fixed epoch input and independently owned color outputs for FULL calls.
++//!
++//! One initialized input is written by the single coordinator and read directly
++//! by all three helpers. Matching done epochs retire every input access. Control
++//! parks helpers and records cold failure state. The exclusive owner retains
++//! Flight, nesting and observations in one cold-start allocation. Successful
++//! calls allocate no storage or threads.
++//! The 4096-spin/512-sample policies and inherited affinity remain unchanged.
++//! Scheduling delays never constitute an engine wall-time abort.
++
++use crate::activity::{self, SideActivity};
++use crate::evaluator_worker::ActivityShelter;
++use crate::influence::Influence;
++use crate::position::{Phase, Position};
++use crate::shelter;
++use crate::pawn_structure::{self, PawnCacheCore};
++use crate::pawn_chain::{self, PawnOutput};
++use crate::types::Color;
++use std::cell::UnsafeCell;
++use std::fmt::Write;
++use std::hint::spin_loop;
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
++use std::sync::{Arc, Condvar, Mutex, MutexGuard};
++use std::thread::{self, JoinHandle};
++use std::time::Instant;
++
++const STARTING: u8 = 0;
++const IDLE: u8 = 1;
++const FAILED: u8 = 4;
++const STOPPED: u8 = 5;
++const PARKED: u8 = 6;
++const COMPLETION_SPINS: usize = 4096;
++const SAMPLE_STRIDE: u64 = 512;
++
++#[cfg(test)]
++std::thread_local! {
++    static FORCED_READINESS: std::cell::Cell<Option<bool>> = const {
++        std::cell::Cell::new(None)
++    };
++    static READINESS_PROBES: std::cell::Cell<usize> = const {
++        std::cell::Cell::new(0)
++    };
++}
++
++#[cfg(test)]
++pub(crate) fn readiness_probe_count() -> usize {
++    READINESS_PROBES.with(|value| value.get())
++}
++
++/// Test coordinator only: pending is conservative; ready still requires real
++/// matching done epochs. Neither override acknowledges work or reads outputs.
++#[cfg(test)]
++pub(crate) fn with_forced_readiness<R>(ready: bool, f: impl FnOnce() -> R) -> R {
++    struct Restore(Option<bool>);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            FORCED_READINESS.with(|value| value.set(self.0));
++        }
++    }
++    let previous = FORCED_READINESS.with(|value| value.replace(Some(ready)));
++    let _restore = Restore(previous);
++    f()
++}
++
++#[derive(Clone, Copy)]
++pub(crate) struct DispatchToken {
++    generation: u64,
++    sampled: bool,
++}
++
++/// Concrete initialized storage, never a fabricated or zeroed Position.
++struct Packet {
++    generation: u64,
++    position: Position,
++    influence: Influence,
++    published: Option<Instant>,
++    pawn: PawnRequest,
++}
++
++#[derive(Clone, Copy)]
++pub(crate) struct PawnRequest {
++    pub fresh: bool,
++    pub material: i32,
++    pub phase: Phase,
++    pub structure_weights: [i32; 2],
++    pub progress_weights: [i32; 2],
++}
++
++#[derive(Clone, Copy, Default)]
++struct PawnResult { generation: u64, value: PawnOutput }
++
++#[repr(C, align(64))]
++struct PawnRegion { output: UnsafeCell<PawnResult>, done: AtomicU64 }
++
++#[derive(Clone, Copy)]
++struct SideOutput {
++    generation: u64,
++    activity: SideActivity,
++    opposite_shelter: i32,
++    ready_ns: u64,
++    kernel_ns: u64,
++    copy_ns: u64,
++}
++
++impl SideOutput {
++    fn initial() -> Self {
++        Self {
++            generation: 0, activity: SideActivity::default(), opposite_shelter: 0,
++            ready_ns: 0, kernel_ns: 0, copy_ns: 0,
++        }
++    }
++}
++
++// Fixed 64-byte separation hypothesis; no inference from guest cache inventory.
++#[repr(C, align(64))]
++struct RequestRegion {
++    request: AtomicU64,
++}
++
++#[repr(C, align(64))]
++struct PacketRegion {
++    value: UnsafeCell<Packet>,
++}
++
++#[repr(C, align(64))]
++struct SideRegion {
++    output: UnsafeCell<SideOutput>,
++    done: AtomicU64,
++}
++
++#[repr(C)]
++struct Cells {
++    input: PacketRegion,
++    sides: [SideRegion; 2],
++    pawn: PawnRegion,
++}
++
++// SAFETY: See ownership-proof.md written before this extension. The sole owner
++// writes Packet only in Flight::None. None requires ALL THREE matching done
++// Acquires and ended scalar output reads, or all three real parked/exited acks.
++// Request Release/Acquire publishes one initialized Packet to three lexical
++// readers. Each ends all Packet accesses before its distinct output/done Release.
++// Done Acquires both publish outputs and retire input borrows. A later request
++// carries the reverse edge before any subsequent output write. Color-pair-only
++// readiness grants no packet/output ownership. Discarding waits for all THREE
++// real retirements; terminal flags alone retire nobody. No whole Cells/Shared
++// mutable reference is formed. The cache is not in these payload cells.
++unsafe impl Sync for Cells {}
++
++impl Cells {
++    fn output(&self, side: usize) -> &UnsafeCell<SideOutput> {
++        if side == 0 { &self.sides[0].output } else { &self.sides[1].output }
++    }
++}
++
++#[repr(C)]
++struct Reader {
++    state: AtomicU8,
++    failed_generation: AtomicU64,
++}
++
++impl Reader {
++    fn new() -> Self {
++        Self {
++            state: AtomicU8::new(STARTING),
++            failed_generation: AtomicU64::new(0),
++        }
++    }
++}
++
++#[derive(Clone, Copy)]
++struct Metadata {
++    generation: u64,
++    material: i32,
++    mobility_weights: [i32; 2],
++    shelter_weights: [i32; 2],
++    phase: Phase,
++    published: Option<Instant>,
++    owner_ready_ns: Option<u64>,
++}
++
++#[derive(Clone, Copy, Default)]
++enum Flight {
++    #[default]
++    None,
++    Published(Metadata),
++    Discarding(Metadata),
++}
++
++#[derive(Default)]
++struct Control {
++    active: bool,
++    closing: bool,
++    shutdown: bool,
++    failures: [Option<String>; 3],
++    cache_slot: Option<PawnCacheCore>,
++    cache_command: u8,
++    cache_sequence: u64,
++    cache_ack: u64,
++    cache_installed: bool,
++    owner_failure: Option<String>,
++}
++
++/// Ordinary fields accessed only through the exclusive original worker. Helpers
++/// cannot observe or retire a Flight, change nesting, or update observations.
++#[derive(Default)]
++struct OwnerState {
++    generation: u64,
++    depth: usize,
++    flight: Flight,
++    readiness: Readiness,
++    // Monotone: once all three real joins finish, saved positive depths are obsolete.
++    drained: bool,
++    cache_recovered: bool,
++}
++
++#[repr(C, align(64))]
++struct LifecycleRegion {
++    readers: [Reader; 3],
++    stop: AtomicBool,
++    active_scopes: AtomicUsize,
++}
++
++#[repr(C, align(64))]
++struct LatchRegion {
++    waiting: AtomicBool,
++}
++
++#[repr(C, align(64))]
++struct WaitRegion {
++    wake: Condvar,
++    // Exactly one coordinator completion waiter. Never held with Control.
++    sleep: Mutex<()>,
++    completed: Condvar,
++}
++
++#[repr(C, align(64))]
++struct ControlRegion {
++    value: Mutex<Control>,
++}
++
++#[repr(C)]
++struct Shared {
++    publication: RequestRegion,
++    cells: Cells,
++    lifecycle: LifecycleRegion,
++    latch: LatchRegion,
++    waits: WaitRegion,
++    owner: ControlRegion,
++    #[cfg(test)]
++    tests: TestHooks,
++}
++
++#[derive(Clone, Copy, Default)]
++struct Startup {
++    #[cfg(test)]
++    fail_spawn: Option<usize>,
++    #[cfg(test)]
++    fail_entry: Option<usize>,
++    #[cfg(test)]
++    stop_entry: Option<usize>,
++    #[cfg(test)]
++    panic_entry: Option<usize>,
++    #[cfg(test)]
++    stop_after_request: Option<usize>,
++    #[cfg(test)]
++    fail_activation: Option<usize>,
++}
++
++pub(crate) struct CachePeerWorker {
++    shared: Arc<Shared>,
++    threads: [Option<JoinHandle<()>>; 3],
++    owner: Box<OwnerState>,
++    close_error_reported: bool,
++}
++
++impl CachePeerWorker {
++    pub(crate) fn start() -> Result<Self, String> {
++        #[cfg(test)]
++        if FAIL_NEXT_START.with(|flag| flag.replace(false)) {
++            return Self::start_with(Startup { fail_spawn: Some(2), ..Startup::default() });
++        }
++        Self::start_with(Startup::default())
++    }
++
++    fn start_with(startup: Startup) -> Result<Self, String> {
++        let position = Position::from_fen(
++            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
++        ).map_err(|error| format!("cannot initialize colors input: {error}"))?;
++        let influence = Influence::build(&position);
++        let shared = Arc::new(Shared {
++            publication: RequestRegion { request: AtomicU64::new(0) },
++            cells: Cells {
++                input: PacketRegion {
++                    value: UnsafeCell::new(Packet { generation: 0, position, influence, published: None,
++                        pawn: PawnRequest { fresh: false, material: 0, phase: position.phase(), structure_weights: [0; 2], progress_weights: [0; 2] } }),
++                },
++                sides: [
++                    SideRegion { output: UnsafeCell::new(SideOutput::initial()), done: AtomicU64::new(0) },
++                    SideRegion { output: UnsafeCell::new(SideOutput::initial()), done: AtomicU64::new(0) },
++                ],
++                pawn: PawnRegion { output: UnsafeCell::new(PawnResult::default()), done: AtomicU64::new(0) },
++            },
++            lifecycle: LifecycleRegion {
++                readers: [Reader::new(), Reader::new(), Reader::new()],
++                stop: AtomicBool::new(false),
++                active_scopes: AtomicUsize::new(0),
++            },
++            latch: LatchRegion { waiting: AtomicBool::new(false) },
++            waits: WaitRegion {
++                wake: Condvar::new(), sleep: Mutex::new(()), completed: Condvar::new(),
++            },
++            owner: ControlRegion { value: Mutex::new(Control::default()) },
++            #[cfg(test)]
++            tests: TestHooks::new(startup),
++        });
++        #[cfg(not(test))]
++        let _ = startup;
++        let mut worker = Self {
++            shared, threads: [None, None, None], owner: Box::new(OwnerState::default()),
++            close_error_reported: false,
++        };
++        for side in 0..3 {
++            #[cfg(test)]
++            if startup.fail_spawn == Some(side) {
++                worker.failed_spawn(side, "controlled colors spawn failure".into());
++                let failure = worker.failure();
++                let _ = worker.shutdown();
++                return Err(failure);
++            }
++            let worker_shared = Arc::clone(&worker.shared);
++            let handle = thread::Builder::new()
++                .name(match side { 0 => "rook2-eval-white", 1 => "rook2-eval-black", _ => "rook2-eval-pawn" }.into())
++                .spawn(move || {
++                    // The assertion applies only to this concrete loop. Its
++                    // Packet reference is confined to compute_input's lexical
++                    // block; unwinding drops it before this terminal handler.
++                    // Partial output never gets a successful done publication.
++                    // The actual mutable core lives OUTSIDE the caught kernel.
++                    let mut core: Option<PawnCacheCore> = None;
++                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
++                        || if side == 2 { run_pawn(&worker_shared, &mut core) } else { run_active(&worker_shared, side) },
++                    ));
++                    let failure = match result {
++                        Ok(Ok(())) => None,
++                        Ok(Err(error)) => Some(error),
++                        Err(_) => Some(format!("{} colors reader panicked", side_name(side))),
++                    };
++                    if side == 2 {
++                        // No reader uses core now. Recovery takes it only after join.
++                        if let Some(core) = core { control_lock(&worker_shared).cache_slot = Some(core); }
++                    }
++                    publish_terminal(&worker_shared, side, failure);
++                });
++            match handle {
++                Ok(handle) => worker.threads[side] = Some(handle),
++                Err(error) => {
++                    worker.failed_spawn(side, format!("cannot start {} colors reader: {error}", side_name(side)));
++                    let failure = worker.failure();
++                    let _ = worker.shutdown();
++                    return Err(failure);
++                }
++            }
++        }
++        let mut control = control_lock(&worker.shared);
++        while !all_state(&worker.shared, PARKED) && !terminal(&worker.shared) {
++            control = wait_control(&worker.shared, control);
++        }
++        let parked = all_state(&worker.shared, PARKED) && !terminal(&worker.shared);
++        drop(control);
++        if parked { Ok(worker) } else {
++            let failure = worker.failure();
++            let _ = worker.shutdown();
++            Err(failure)
++        }
++    }
++
++    fn failed_spawn(&self, side: usize, failure: String) {
++        // Only genuinely unstarted readers may be declared retired here.
++        publish_terminal(&self.shared, side, Some(failure));
++        for unstarted in side + 1..3 {
++            publish_terminal(&self.shared, unstarted, None);
++        }
++    }
++
++    pub(crate) fn activation_depth(&self) -> usize { self.owner.depth }
++
++    /// The enclosing entry saves depth before opening and always restores this
++    /// same original worker, including an error or unwind during partial opening.
++    pub(crate) fn activate(&mut self) -> Result<(), String> {
++        if self.owner.drained || terminal(&self.shared) { return Err(self.failure()); }
++        let depth = self.owner.depth.checked_add(1)
++            .ok_or("colors activation depth exhausted")?;
++        if self.owner.depth != 0 {
++            self.owner.depth = depth;
++            return Ok(());
++        }
++        let mut control = control_lock(&self.shared);
++        if control.shutdown || control.closing || terminal(&self.shared) {
++            return Err(failure_in(&control));
++        }
++        self.owner.depth = depth;
++        control.active = true;
++        self.shared.lifecycle.active_scopes.store(1, Ordering::Release);
++        self.shared.waits.wake.notify_all();
++        while !all_state(&self.shared, IDLE) && !terminal(&self.shared) {
++            control = wait_control(&self.shared, control);
++        }
++        if terminal(&self.shared) { Err(failure_in(&control)) } else { Ok(()) }
++    }
++
++    pub(crate) fn restore_activation(&mut self, saved_depth: usize) -> Result<(), String> {
++        // Terminal shutdown supersedes all enclosing saved depths. In particular,
++        // inner exhaustion can drain at depth two before either cleanup runs.
++        if self.owner.drained {
++            self.owner.depth = 0;
++            return Ok(());
++        }
++        if terminal(&self.shared) {
++            let failure = self.failure();
++            let drain = self.shutdown();
++            return Err(drain.err().unwrap_or(failure));
++        }
++        if saved_depth > self.owner.depth {
++            return Err("colors activation restoration exceeds current depth".into());
++        }
++        if saved_depth == self.owner.depth { return Ok(()); }
++        self.owner.depth = saved_depth;
++        if saved_depth != 0 { return Ok(()); }
++        claim_discard(&mut self.owner);
++        let mut control = control_lock(&self.shared);
++        control.active = false;
++        control.closing = true;
++        self.shared.lifecycle.active_scopes.store(0, Ordering::Release);
++        // The request publication precedes this cold-mutex release. Readers
++        // recheck request/seen under that mutex before acknowledging PARKED.
++        // Failure/stop alone never retires a peer's input or output accesses.
++        while !quiescent(&self.shared) { control = wait_control(&self.shared, control); }
++        if terminal(&self.shared) {
++            let failure = failure_in(&control);
++            drop(control);
++            let drain = self.shutdown();
++            return Err(drain.err().unwrap_or(failure));
++        }
++        retire_flight(&mut self.owner, false);
++        control.closing = false;
++        self.shared.waits.wake.notify_all();
++        Ok(())
++    }
++
++    pub(crate) fn dispatch(
++        &mut self,
++        position: &Position,
++        influence: &Influence,
++        material: i32,
++        mobility_weights: [i32; 2],
++        shelter_weights: [i32; 2],
++        pawn: PawnRequest,
++    ) -> Result<DispatchToken, String> {
++        #[cfg(test)]
++        test_pause(&self.shared, &self.shared.tests.before_dispatch);
++        if self.owner.depth == 0 || self.owner.drained || terminal(&self.shared) {
++            return Err(self.failure());
++        }
++        if !matches!(self.owner.flight, Flight::None) {
++            return Err("colors dispatch while a flight is still owned".into());
++        }
++        let Some(generation) = self.owner.generation.checked_add(1) else {
++            let error = "colors epoch exhausted".to_string();
++            {
++                let mut control = control_lock(&self.shared);
++                control.owner_failure = Some(error.clone());
++                self.shared.lifecycle.stop.store(true, Ordering::Release);
++                control.closing = true;
++                self.shared.waits.wake.notify_all();
++            }
++            signal_completion(&self.shared);
++            // Exhaustion is terminal, never a reset or fabricated completion.
++            let _ = self.shutdown();
++            return Err(error);
++        };
++        let sampled = generation % SAMPLE_STRIDE == 0;
++        let phase = position.phase();
++        // SAFETY: The enclosing operation retains this exclusive original owner.
++        // Local Flight::None proves both old input readers and output reads ended.
++        unsafe {
++            self.shared.cells.input.value.get().write(Packet {
++                generation, position: *position, influence: *influence, published: None, pawn,
++            });
++        }
++        #[cfg(test)]
++        if self.shared.tests.fail_before_publish.swap(false, Ordering::SeqCst) {
++            // The initialized input is private and no new request was released.
++            // Flight stays None and the epoch/statistics do not advance.
++            return Err("controlled colors failure before publication".into());
++        }
++        self.owner.readiness.dispatches += 1;
++        if sampled { self.owner.readiness.sampled_dispatches += 1; }
++        let published = if sampled { Some(Instant::now()) } else { None };
++        // SAFETY: Still unpublished and exclusively coordinator-owned. Timing
++        // is installed immediately before publication, after the packet copy.
++        unsafe {
++            std::ptr::addr_of_mut!((*self.shared.cells.input.value.get()).published).write(published);
++        }
++        self.owner.flight = Flight::Published(Metadata {
++            generation, material, mobility_weights, shelter_weights, phase,
++            published, owner_ready_ns: None,
++        });
++        // Nothing fallible lies between installing Published and this release.
++        self.shared.publication.request.store(generation, Ordering::Release);
++        self.owner.generation = generation;
++        Ok(DispatchToken { generation, sampled })
++    }
++
++    pub(crate) fn owner_ready(&mut self, token: DispatchToken) -> Result<(), String> {
++        if !token.sampled { return Ok(()); }
++        let ready = Instant::now();
++        let Flight::Published(ref mut metadata) = self.owner.flight else {
++            return Err("colors owner-ready has no published flight".into());
++        };
++        if metadata.generation != token.generation {
++            return Err("colors owner-ready generation mismatch".into());
++        }
++        if metadata.owner_ready_ns.is_some() {
++            return Err("colors owner-ready recorded twice".into());
++        }
++        let published = metadata.published.ok_or("colors sampled flight lacks publication time")?;
++        metadata.owner_ready_ns = Some(elapsed_ns(published, ready));
++        Ok(())
++    }
++
++    /// Scheduling hint only. Does not claim Flight, acquire scalar outputs,
++    /// retire input, or acknowledge either reader. complete remains authority.
++    pub(crate) fn is_complete_now(&self, token: DispatchToken) -> Result<bool, String> {
++        #[cfg(test)]
++        READINESS_PROBES.with(|value| value.set(value.get() + 1));
++        if token.generation == 0 || token.generation != self.owner.generation {
++            return Err("colors readiness token is not the current epoch".into());
++        }
++        if terminal(&self.shared) { return Err(self.failure()); }
++        #[cfg(test)]
++        if let Some(ready) = FORCED_READINESS.with(|value| value.get()) {
++            if !ready { return Ok(false); }
++            loop {
++                if terminal(&self.shared) { return Err(self.failure()); }
++                if both_done(&self.shared, token.generation) { return Ok(true); }
++                spin_loop();
++            }
++        }
++        Ok(both_done(&self.shared, token.generation))
++    }
++
++    pub(crate) fn complete(&mut self) -> Result<(ActivityShelter, PawnOutput), String> {
++        let generation = self.owner.generation;
++        if generation == 0 { return Err("colors complete without a dispatch".into()); }
++        let join_started = if generation % SAMPLE_STRIDE == 0 { Some(Instant::now()) } else { None };
++        // No Control mutex may span spinning or the Sleep wait.
++        if wait_completion(&self.shared, generation).is_err() {
++            return Err(self.failure());
++        }
++        if terminal(&self.shared) { return Err(self.failure()); }
++        let metadata = match self.owner.flight {
++            Flight::Published(metadata) if metadata.generation == generation
++                && self.owner.depth != 0 => metadata,
++            _ => return Err("colors completion lost ownership of its flight".into()),
++        };
++        // Matching done Acquires remain the only completion authority. The
++        // exclusive owner cannot close while this method is consuming outputs.
++        if !all_done(&self.shared, generation) {
++            return Err("cache-peer completion before all three matching done epochs".into());
++        }
++        #[cfg(test)]
++        test_pause(&self.shared, &self.shared.tests.consuming);
++        // SAFETY: ALL3 done Acquire loads publish these separate initialized
++        // scalar outputs and retire their input borrows. Local Published plus
++        // the enclosing exclusive borrow excludes close. These Copy reads end
++        // here, before Flight::None and the next request Release permitting
++        // either writer's next write.
++        let (white, black) = unsafe {
++            (
++                self.shared.cells.sides[0].output.get().read(),
++                self.shared.cells.sides[1].output.get().read(),
++            )
++        };
++        if white.generation != generation || black.generation != generation {
++            return Err("colors completion generation mismatch".into());
++        }
++        if terminal(&self.shared) { return Err(self.failure()); }
++        if metadata.published.is_some() {
++            let join_ns = join_started.map(|start| duration_ns(start.elapsed())).unwrap_or(0);
++            self.owner.readiness.record_complete(white, black, metadata.owner_ready_ns, join_ns);
++        }
++        // ALL3 done acquired above retires this third input/output access.
++        let pawn = unsafe { self.shared.cells.pawn.output.get().read() };
++        if pawn.generation != generation { return Err("pawn completion generation mismatch".into()); }
++        if terminal(&self.shared) { return Err(self.failure()); }
++        self.owner.flight = Flight::None;
++        // Composition reads coordinator metadata and scalar locals, not input.
++        Ok((ActivityShelter {
++            activity: activity::combine_sides(
++                [white.activity, black.activity], metadata.material,
++                metadata.mobility_weights, metadata.phase,
++            ),
++            shelter: shelter::combine_sides(
++                [black.opposite_shelter, white.opposite_shelter],
++                metadata.material, metadata.shelter_weights,
++            ),
++        }, pawn.value))
++    }
++
++    pub(crate) fn check_running(&self) -> Result<(), String> {
++        if terminal(&self.shared) { Err(self.failure()) } else { Ok(()) }
++    }
++
++    fn failure(&self) -> String { failure_in(&control_lock(&self.shared)) }
++
++    // Cold commands use Control only with no live flight; no FULL acquires it.
++    fn cache_command(&mut self, command: u8) -> Result<(), String> {
++        if self.owner.depth != 0 || !matches!(self.owner.flight, Flight::None)
++            || !all_state(&self.shared, PARKED) || terminal(&self.shared) {
++            return Err("cache command requires parked, healthy readers".into());
++        }
++        let mut control = control_lock(&self.shared);
++        control.cache_sequence = control.cache_sequence.checked_add(1).ok_or("cache command epoch exhausted")?;
++        let sequence = control.cache_sequence;
++        control.cache_command = command;
++        self.shared.waits.wake.notify_all();
++        while control.cache_ack != sequence && !terminal(&self.shared) {
++            control = wait_control(&self.shared, control);
++        }
++        if terminal(&self.shared) { Err(failure_in(&control)) } else { Ok(()) }
++    }
++
++    pub(crate) fn install_cache(&mut self, core: &mut Option<PawnCacheCore>) -> Result<(), String> {
++        // Caller retains this worker even on error and must joined-recover it.
++        {
++            // This new worker has never received a core. Deposit BEFORE every
++            // fallible/terminal check, including a concurrent startup failure.
++            let mut control = control_lock(&self.shared);
++            // A duplicate caller retains its incoming core. The one legitimate
++            // transfer deposits actual state before terminal/parked checks.
++            if control.cache_installed || control.cache_slot.is_some() {
++                return Err("duplicate cache installation".into());
++            }
++            control.cache_slot = core.take();
++        }
++        self.cache_command(1)
++    }
++
++    pub(crate) fn reset_cache(&mut self) -> Result<(), String> {
++        let depth = self.owner.depth;
++        self.restore_activation(0)?;
++        self.cache_command(2)?;
++        for _ in 0..depth { self.activate()?; }
++        Ok(())
++    }
++
++    pub(crate) fn take_joined_cache(&mut self) -> Option<PawnCacheCore> {
++        if !self.owner.drained { return None; }
++        let core = control_lock(&self.shared).cache_slot.take();
++        if core.is_some() { self.owner.cache_recovered = true; }
++        core
++    }
++
++    pub(crate) fn readiness_report(&self) -> String {
++        let mut report = self.owner.readiness.json();
++        report.pop();
++        let done = [self.shared.cells.sides[0].done.load(Ordering::Acquire),
++            self.shared.cells.sides[1].done.load(Ordering::Acquire), self.shared.cells.pawn.done.load(Ordering::Acquire)];
++        write!(report, ",\"cachePeerFour\":{{\"enabled\":true,\"joined\":{},\"actualReaderCount\":3,\"requestEpoch\":{},\"doneEpochs\":[{},{},{}],\"cacheRecovered\":{}}}}}",
++            self.owner.drained, self.owner.generation, done[0], done[1], done[2],
++            self.owner.cache_recovered).unwrap();
++        report
++    }
++
++    pub(crate) fn shutdown(&mut self) -> Result<(), String> {
++        if self.owner.drained {
++            let control = control_lock(&self.shared);
++            return if has_failure(&control) { Err(failure_in(&control)) } else { Ok(()) };
++        }
++        self.owner.depth = 0;
++        claim_discard(&mut self.owner);
++        {
++            let mut control = control_lock(&self.shared);
++            control.shutdown = true;
++            control.active = false;
++            control.closing = true;
++            self.shared.lifecycle.active_scopes.store(0, Ordering::Release);
++            self.shared.lifecycle.stop.store(true, Ordering::Release);
++            self.shared.waits.wake.notify_all();
++        }
++        // Terminal publication always participates in the SC latch chain, even
++        // if no waiter appears registered. Control has already been released.
++        signal_completion(&self.shared);
++        for side in 0..3 {
++            if let Some(handle) = self.threads[side].take() {
++                if handle.join().is_err() {
++                    publish_terminal(&self.shared, side, Some(format!(
++                        "{} colors reader exited with an uncaught panic", side_name(side),
++                    )));
++                }
++            }
++        }
++        let mut control = control_lock(&self.shared);
++        // All started readers have actually joined; unstarted readers were
++        // marked retired by failed_spawn. No cleanup path mutates the cells.
++        debug_assert!(quiescent(&self.shared));
++        retire_flight(&mut self.owner, has_failure(&control));
++        self.owner.drained = true;
++        control.closing = false;
++        self.shared.waits.wake.notify_all();
++        if has_failure(&control) {
++            self.close_error_reported = true;
++            return Err(failure_in(&control));
++        }
++        Ok(())
++    }
++
++    #[cfg(test)]
++    pub(crate) fn test_observer(&self) -> CachePeerWorkerObserver {
++        CachePeerWorkerObserver { shared: Arc::clone(&self.shared) }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn is_parked(&self) -> bool {
++        let control = control_lock(&self.shared);
++        all_state(&self.shared, PARKED) && self.owner.depth == 0 && !control.active
++            && !control.closing && matches!(self.owner.flight, Flight::None)
++    }
++}
++
++/// Passive test observation: this handle cannot open, close or access payloads.
++#[cfg(test)]
++pub(crate) struct CachePeerWorkerObserver {
++    shared: Arc<Shared>,
++}
++
++#[cfg(test)]
++impl CachePeerWorkerObserver {
++    pub(crate) fn is_parked(&self) -> bool {
++        let control = control_lock(&self.shared);
++        all_state(&self.shared, PARKED) && !control.active && !control.closing
++            && self.shared.lifecycle.active_scopes.load(Ordering::Acquire) == 0
++    }
++}
++
++impl Drop for CachePeerWorker {
++    fn drop(&mut self) {
++        let reported = self.close_error_reported;
++        if let Err(error) = self.shutdown() {
++            if reported { return; }
++            if thread::panicking() {
++                eprintln!("colors worker shutdown failed during unwind: {error}");
++            } else {
++                panic!("colors worker shutdown failed: {error}");
++            }
++        }
++    }
++}
++
++fn run_active(shared: &Shared, side: usize) -> Result<(), String> {
++    #[cfg(test)]
++    {
++        if shared.tests.startup.fail_entry == Some(side) {
++            return Err("controlled colors startup failure".into());
++        }
++        if shared.tests.startup.stop_entry == Some(side) { return Ok(()); }
++        if shared.tests.startup.panic_entry == Some(side) { panic!("controlled colors startup panic"); }
++    }
++    let mut seen = 0;
++    park(shared, side, seen);
++    #[cfg(test)]
++    if shared.tests.startup.fail_activation == Some(side) {
++        return Err("controlled colors partial activation failure".into());
++    }
++    let reader = &shared.cells.sides[side];
++    loop {
++        if terminal(shared) { return Ok(()); }
++        let generation = shared.publication.request.load(Ordering::Acquire);
++        if generation != seen {
++            if generation == 0 || generation < seen {
++                return Err("colors reader observed a nonincreasing epoch".into());
++            }
++            let access_started = if generation % SAMPLE_STRIDE == 0 { Some(Instant::now()) } else { None };
++            #[cfg(test)]
++            {
++                test_reader_gate(shared, &shared.tests.input[side], side)?;
++                if shared.tests.startup.stop_after_request == Some(side) { return Ok(()); }
++            }
++            // SAFETY: This exact request Acquire publishes the initialized input.
++            // No next input write is possible before our done or actual exit.
++            let output = unsafe { compute_input(shared, side, generation, access_started)? };
++            // compute_input has returned scalar values; ALL input references,
++            // including published Instant accesses, have ended before this write.
++            // SAFETY: Only this reader writes its concrete output. The acquired
++            // new request also orders the coordinator's prior output reads
++            // before this overwrite; no whole-array mutable borrow is formed.
++            unsafe { shared.cells.output(side).get().write(output); }
++            #[cfg(test)]
++            test_reader_gate(shared, &shared.tests.before_done[side], side)?;
++            reader.done.store(generation, Ordering::Release);
++            seen = generation;
++            #[cfg(test)]
++            test_pause(shared, &shared.tests.before_latch[side]);
++            // Every normal publisher exchanges, unconditionally. Descheduling
++            // after done but before this exchange can delay a cold waiter.
++            signal_completion(shared);
++            continue;
++        }
++        if shared.lifecycle.active_scopes.load(Ordering::Acquire) == 0 {
++            park(shared, side, seen);
++        } else {
++            spin_loop();
++        }
++    }
++}
++
++// This loop borrows the core variable retained outside catch_unwind in startup.
++fn run_pawn(shared: &Shared, core: &mut Option<PawnCacheCore>) -> Result<(), String> {
++    #[cfg(test)]
++    {
++        if shared.tests.startup.fail_entry == Some(2) { return Err("controlled pawn startup failure".into()); }
++        if shared.tests.startup.stop_entry == Some(2) { return Ok(()); }
++        if shared.tests.startup.panic_entry == Some(2) { panic!("controlled pawn startup panic"); }
++    }
++    let mut seen = 0;
++    pawn_park(shared, core, seen)?;
++    #[cfg(test)]
++    if shared.tests.startup.fail_activation == Some(2) { return Err("controlled pawn partial activation failure".into()); }
++    loop {
++        if terminal(shared) { return Ok(()); }
++        let generation = shared.publication.request.load(Ordering::Acquire);
++        if generation != seen {
++            if generation == 0 || generation < seen { return Err("pawn reader observed a nonincreasing epoch".into()); }
++            #[cfg(test)]
++            {
++                test_reader_gate(shared, &shared.tests.input[2], 2)?;
++                if shared.tests.startup.stop_after_request == Some(2) { return Ok(()); }
++            }
++            // SAFETY: request Acquire publishes Packet. ALL3 retirement prevents
++            // its mutation until this block, including test gates, has ended.
++            let value = {
++                let packet = unsafe { &*shared.cells.input.value.get() };
++                if packet.generation != generation { return Err("pawn input generation mismatch".into()); }
++                let request = packet.pawn;
++                let selected = if request.fresh {
++                    pawn_structure::Selection { structure: pawn_structure::fresh(&packet.position, &packet.influence, [1024; 2]), reused: false }
++                } else {
++                    core.as_mut().ok_or("pawn core missing")?.select(&packet.position, &packet.influence)
++                };
++                #[cfg(test)]
++                test_reader_gate(shared, &shared.tests.in_input[2], 2)?;
++                pawn_chain::compute(&packet.position, &packet.influence, request.phase, request.material,
++                    request.structure_weights, request.progress_weights, selected)
++            };
++            // SAFETY: only pawn reader writes this slot; its Packet borrow ended.
++            // Acquired next request carries prior owner output-read reverse edge.
++            unsafe { shared.cells.pawn.output.get().write(PawnResult { generation, value }); }
++            #[cfg(test)]
++            test_reader_gate(shared, &shared.tests.before_done[2], 2)?;
++            shared.cells.pawn.done.store(generation, Ordering::Release);
++            seen = generation;
++            #[cfg(test)]
++            test_pause(shared, &shared.tests.before_latch[2]);
++            signal_completion(shared);
++            continue;
++        }
++        if shared.lifecycle.active_scopes.load(Ordering::Acquire) == 0 {
++            pawn_park(shared, core, seen)?;
++        } else { spin_loop(); }
++    }
++}
++
++fn pawn_park(shared: &Shared, core: &mut Option<PawnCacheCore>, seen: u64) -> Result<(), String> {
++    let mut control = control_lock(shared);
++    if terminal(shared) || shared.publication.request.load(Ordering::Acquire) != seen { return Ok(()); }
++    loop {
++        if terminal(shared) { return Ok(()); }
++        // Cold commands are admitted only after PARKED acknowledgment. A command
++        // leaves no live Packet borrow and publishes acknowledgment under Control.
++        match control.cache_command {
++            1 => {
++                if core.is_some() { return Err("duplicate pawn installation".into()); }
++                *core = Some(control.cache_slot.take().ok_or("missing installation core")?);
++                control.cache_installed = true;
++                control.cache_command = 0;
++                control.cache_ack = control.cache_sequence;
++                shared.waits.wake.notify_all();
++            }
++            2 => {
++                core.as_mut().ok_or("reset without pawn core")?.clear();
++                control.cache_command = 0;
++                control.cache_ack = control.cache_sequence;
++                shared.waits.wake.notify_all();
++            }
++            _ => {}
++        }
++        if control.active {
++            if core.is_none() { return Err("activation without pawn core".into()); }
++            shared.lifecycle.readers[2].state.store(IDLE, Ordering::Release);
++            shared.waits.wake.notify_all();
++            return Ok(());
++        }
++        shared.lifecycle.readers[2].state.store(PARKED, Ordering::Release);
++        shared.waits.wake.notify_all();
++        control = wait_control(shared, control);
++    }
++}
++
++/// Caller must have acquired request(g) and own reader side. The only borrowed
++/// Packet lives in this lexical block; the return type contains scalar Copies.
++unsafe fn compute_input(
++    shared: &Shared, side: usize, generation: u64, access_started: Option<Instant>,
++) -> Result<SideOutput, String> {
++    let output = {
++        // SAFETY: The caller's request Acquire and the done/retirement protocol
++        // exclude input mutation for this entire block.
++        let packet = unsafe { &*shared.cells.input.value.get() };
++        if packet.generation != generation { return Err("colors input generation mismatch".into()); }
++        let kernel_started = packet.published.map(|_| Instant::now());
++        // Existing field name/timer positions remain: this now observes input
++        // access setup, with no packet memcpy or input mutex. Actual direct
++        // packet cache traffic occurs inside the following kernel interval.
++        let copy_ns = match (access_started, kernel_started) {
++            (Some(start), Some(end)) => elapsed_ns(start, end), _ => 0,
++        };
++        let color = if side == 0 { Color::White } else { Color::Black };
++        let activity = activity::compute_side(&packet.position, &packet.influence, color);
++        let opposite_shelter = shelter::compute_side(
++            &packet.position, &packet.influence, color.opponent(), activity.pressure,
++        );
++        #[cfg(test)]
++        test_reader_gate(shared, &shared.tests.in_input[side], side)?;
++        let kernel_ns = kernel_started.map(|start| duration_ns(start.elapsed())).unwrap_or(0);
++        // Last Packet access, sampled or otherwise. There is no output mutex;
++        // the same ready clock sits immediately before output publication.
++        let ready_ns = packet.published.map(|start| duration_ns(start.elapsed())).unwrap_or(0);
++        SideOutput { generation, activity, opposite_shelter, ready_ns, kernel_ns, copy_ns }
++    };
++    Ok(output)
++}
++
++fn side_name(side: usize) -> &'static str { match side { 0 => "white", 1 => "black", _ => "pawn" } }
++
++fn all_state(shared: &Shared, state: u8) -> bool {
++    shared.lifecycle.readers.iter().all(|reader| reader.state.load(Ordering::Acquire) == state)
++}
++
++fn quiescent(shared: &Shared) -> bool {
++    shared.lifecycle.readers.iter().all(|reader| matches!(reader.state.load(Ordering::Acquire), PARKED | FAILED | STOPPED))
++}
++
++fn all_terminal(shared: &Shared) -> bool {
++    shared.lifecycle.readers.iter().all(|reader| matches!(reader.state.load(Ordering::Acquire), FAILED | STOPPED))
++}
++
++fn terminal(shared: &Shared) -> bool { shared.lifecycle.stop.load(Ordering::Acquire) }
++
++fn both_done(shared: &Shared, generation: u64) -> bool {
++    shared.cells.sides.iter().all(|reader| reader.done.load(Ordering::Acquire) == generation)
++}
++
++fn all_done(shared: &Shared, generation: u64) -> bool {
++    both_done(shared, generation) && shared.cells.pawn.done.load(Ordering::Acquire) == generation
++}
++
++fn has_failure(control: &Control) -> bool {
++    control.owner_failure.is_some() || control.failures.iter().any(Option::is_some)
++}
++
++fn failure_in(control: &Control) -> String {
++    control.owner_failure.clone().or_else(|| control.failures.iter().find_map(Clone::clone))
++        .unwrap_or_else(|| "colors worker entered an invalid or stopped state".into())
++}
++
++fn control_lock(shared: &Shared) -> MutexGuard<'_, Control> {
++    shared.owner.value.lock().unwrap_or_else(|error| error.into_inner())
++}
++
++/// All normal and terminal publishers participate in the SAME SC RMW chain.
++/// If this consumes registration, Sleep makes notification follow the waiter's
++/// predicate recheck and atomic unlock/sleep. Never called while holding Control.
++fn signal_completion(shared: &Shared) {
++    if shared.latch.waiting.swap(false, Ordering::SeqCst) {
++        let _sleep = shared.waits.sleep.lock().unwrap_or_else(|error| error.into_inner());
++        shared.waits.completed.notify_all();
++    }
++}
++
++fn wait_completion(shared: &Shared, generation: u64) -> Result<(), String> {
++    for _ in 0..COMPLETION_SPINS {
++        if terminal(shared) { return Err("colors completion stopped".into()); }
++        if all_done(shared, generation) { return Ok(()); }
++        spin_loop();
++    }
++    let mut sleep = shared.waits.sleep.lock().unwrap_or_else(|error| error.into_inner());
++    loop {
++        #[cfg(test)]
++        test_pause(shared, &shared.tests.before_registration);
++        // A prior publisher's SC exchange precedes this one and carries its
++        // done publication to our Acquire recheck. A later publisher either
++        // consumes true and owes a Sleep-coordinated wake, or another does.
++        shared.latch.waiting.swap(true, Ordering::SeqCst);
++        #[cfg(test)]
++        {
++            shared.tests.registrations.fetch_add(1, Ordering::SeqCst);
++            test_pause(shared, &shared.tests.after_registration);
++        }
++        let stopped = terminal(shared);
++        let done = all_done(shared, generation);
++        if stopped || done {
++            shared.latch.waiting.swap(false, Ordering::SeqCst);
++            drop(sleep);
++            return if stopped { Err("colors completion stopped".into()) } else { Ok(()) };
++        }
++        sleep = shared.waits.completed.wait(sleep).unwrap_or_else(|error| error.into_inner());
++        // Re-register on EVERY spurious/early wake before checking/sleeping.
++    }
++}
++
++fn publish_terminal(shared: &Shared, side: usize, failure: Option<String>) {
++    {
++        let mut control = control_lock(shared);
++        let reader = &shared.lifecycle.readers[side];
++        if let Some(error) = failure {
++            control.failures[side] = Some(error);
++            reader.failed_generation.store(shared.publication.request.load(Ordering::Acquire), Ordering::Relaxed);
++            reader.state.store(FAILED, Ordering::Release);
++        } else if reader.state.load(Ordering::Acquire) != FAILED {
++            reader.state.store(STOPPED, Ordering::Release);
++        }
++        // This handler runs only after that reader's concrete loop has exited,
++        // including unwind. It never acknowledges or mutates its peer's cells.
++        shared.lifecycle.stop.store(true, Ordering::Release);
++        shared.waits.wake.notify_all();
++    }
++    signal_completion(shared);
++}
++
++fn claim_discard(owner: &mut OwnerState) {
++    if let Flight::Published(metadata) = owner.flight {
++        owner.flight = Flight::Discarding(metadata);
++    }
++}
++
++fn retire_flight(owner: &mut OwnerState, failed: bool) {
++    let metadata = match owner.flight {
++        Flight::None => return,
++        Flight::Published(metadata) | Flight::Discarding(metadata) => metadata,
++    };
++    if metadata.published.is_some() {
++        if failed { owner.readiness.failed_samples += 1; }
++        else { owner.readiness.discarded_samples += 1; }
++    }
++    owner.flight = Flight::None;
++}
++
++/// No cell access here. Under Control an unseen published epoch must be handled
++/// by the reader loop before PARKED, unless the reader actually exits instead.
++fn park(shared: &Shared, side: usize, seen: u64) {
++    let mut control = control_lock(shared);
++    if terminal(shared) || shared.publication.request.load(Ordering::Acquire) != seen { return; }
++    if control.active { return; }
++    shared.lifecycle.readers[side].state.store(PARKED, Ordering::Release);
++    shared.waits.wake.notify_all();
++    while !control.active && !terminal(shared) {
++        control = wait_control(shared, control);
++    }
++    if !terminal(shared) {
++        shared.lifecycle.readers[side].state.store(IDLE, Ordering::Release);
++        shared.waits.wake.notify_all();
++    }
++}
++
++fn wait_control<'a>(shared: &'a Shared, control: MutexGuard<'a, Control>) -> MutexGuard<'a, Control> {
++    shared.waits.wake.wait(control).unwrap_or_else(|error| error.into_inner())
++}
++
++fn duration_ns(duration: std::time::Duration) -> u64 {
++    duration.as_nanos().min(u64::MAX as u128) as u64
++}
++
++fn elapsed_ns(start: Instant, end: Instant) -> u64 { duration_ns(end.duration_since(start)) }
++
++/// Fixed-size sparse observations. Each bucket is zero for duration 0, or the
++/// positive duration's bit length capped at 63 (1ns -> 1, 2..3ns -> 2, ...).
++struct Metric {
++    count: u64,
++    sum_ns: u128,
++    min_ns: u64,
++    max_ns: u64,
++    log2_ns: [u64; 64],
++}
++
++impl Default for Metric {
++    fn default() -> Self {
++        Self { count: 0, sum_ns: 0, min_ns: 0, max_ns: 0, log2_ns: [0; 64] }
++    }
++}
++
++impl Metric {
++    fn record(&mut self, ns: u64) {
++        if self.count == 0 { self.min_ns = ns; } else { self.min_ns = self.min_ns.min(ns); }
++        self.max_ns = self.max_ns.max(ns);
++        self.count += 1;
++        self.sum_ns += ns as u128;
++        let bucket = if ns == 0 { 0 } else { (64 - ns.leading_zeros() as usize).min(63) };
++        self.log2_ns[bucket] += 1;
++    }
++
++    fn write_json(&self, output: &mut String) {
++        write!(output, "{{\"count\":{},\"sum_ns\":{},\"min_ns\":{},\"max_ns\":{},\"log2_ns\":[",
++            self.count, self.sum_ns, self.min_ns, self.max_ns).unwrap();
++        for (index, count) in self.log2_ns.iter().enumerate() {
++            if index != 0 { output.push(','); }
++            write!(output, "{count}").unwrap();
++        }
++        output.push_str("]}");
++    }
++}
++
++#[derive(Default)]
++struct Readiness {
++    dispatches: u64,
++    sampled_dispatches: u64,
++    completed_samples: u64,
++    discarded_samples: u64,
++    failed_samples: u64,
++    owner_missing_samples: u64,
++    paired_samples: u64,
++    owner_ready_at_or_after_both: u64,
++    sides_after_owner: u64,
++    white_last: u64,
++    black_last: u64,
++    sides_tied: u64,
++    white_ready: Metric,
++    black_ready: Metric,
++    owner_ready: Metric,
++    white_kernel: Metric,
++    black_kernel: Metric,
++    white_copy: Metric,
++    black_copy: Metric,
++    join_wait: Metric,
++    owner_after_sides: Metric,
++    reader_imbalance: Metric,
++    join_elapsed: Metric,
++}
++
++impl Readiness {
++    fn record_complete(&mut self, white: SideOutput, black: SideOutput, owner: Option<u64>, join_ns: u64) {
++        self.completed_samples += 1;
++        self.white_ready.record(white.ready_ns);
++        self.black_ready.record(black.ready_ns);
++        self.white_kernel.record(white.kernel_ns);
++        self.black_kernel.record(black.kernel_ns);
++        self.white_copy.record(white.copy_ns);
++        self.black_copy.record(black.copy_ns);
++        self.reader_imbalance.record(white.ready_ns.abs_diff(black.ready_ns));
++        self.join_elapsed.record(join_ns);
++        if let Some(owner) = owner {
++            self.paired_samples += 1;
++            self.owner_ready.record(owner);
++            let latest = white.ready_ns.max(black.ready_ns);
++            if owner >= latest { self.owner_ready_at_or_after_both += 1; } else { self.sides_after_owner += 1; }
++            if white.ready_ns > black.ready_ns { self.white_last += 1; }
++            else if black.ready_ns > white.ready_ns { self.black_last += 1; }
++            else { self.sides_tied += 1; }
++            self.join_wait.record(latest.saturating_sub(owner));
++            self.owner_after_sides.record(owner.saturating_sub(latest));
++        } else { self.owner_missing_samples += 1; }
++    }
++
++    fn json(&self) -> String {
++        let mut output = String::new();
++        write!(output, "{{\"schema\":\"rook2-colors-readiness-v1\",\"enabled\":true,\"sample_stride\":{SAMPLE_STRIDE},\"storage\":\"fixed_log2_histograms\",\"histogram_bucket_rule\":\"zero_else_bit_length_capped_63\",\"samples_capped\":0,\"dispatches\":{},\"sampled_dispatches\":{},\"completed_samples\":{},\"discarded_samples\":{},\"failed_samples\":{},\"owner_missing_samples\":{},\"paired_samples\":{},\"owner_ready_at_or_after_both\":{},\"sides_after_owner\":{},\"white_last\":{},\"black_last\":{},\"sides_tied\":{},\"metrics\":{{",
++            self.dispatches, self.sampled_dispatches, self.completed_samples, self.discarded_samples,
++            self.failed_samples, self.owner_missing_samples, self.paired_samples,
++            self.owner_ready_at_or_after_both, self.sides_after_owner, self.white_last,
++            self.black_last, self.sides_tied).unwrap();
++        let metrics = [
++            ("white_ready", &self.white_ready), ("black_ready", &self.black_ready),
++            ("owner_ready", &self.owner_ready), ("white_kernel", &self.white_kernel),
++            ("black_kernel", &self.black_kernel), ("white_copy", &self.white_copy),
++            ("black_copy", &self.black_copy), ("join_wait", &self.join_wait),
++            ("owner_after_sides", &self.owner_after_sides), ("reader_imbalance", &self.reader_imbalance),
++            ("join_elapsed", &self.join_elapsed),
++        ];
++        for (index, (name, metric)) in metrics.iter().enumerate() {
++            if index != 0 { output.push(','); }
++            write!(output, "\"{name}\":").unwrap();
++            metric.write_json(&mut output);
++        }
++        output.push_str("}}");
++        output
++    }
++}
++
++#[cfg(test)]
++#[derive(Default)]
++struct TestGate {
++    blocked: bool,
++    entered: bool,
++    fail: bool,
++    panic: bool,
++}
++
++#[cfg(test)]
++struct TestHooks {
++    startup: Startup,
++    input: [Mutex<TestGate>; 3],
++    in_input: [Mutex<TestGate>; 3],
++    before_done: [Mutex<TestGate>; 3],
++    before_latch: [Mutex<TestGate>; 3],
++    before_registration: Mutex<TestGate>,
++    after_registration: Mutex<TestGate>,
++    consuming: Mutex<TestGate>,
++    before_dispatch: Mutex<TestGate>,
++    wake: Condvar,
++    registrations: AtomicUsize,
++    fail_before_publish: AtomicBool,
++}
++
++#[cfg(test)]
++impl TestHooks {
++    fn new(startup: Startup) -> Self {
++        Self {
++            startup,
++            input: [Mutex::new(TestGate::default()), Mutex::new(TestGate::default()), Mutex::new(TestGate::default())],
++            in_input: [Mutex::new(TestGate::default()), Mutex::new(TestGate::default()), Mutex::new(TestGate::default())],
++            before_done: [Mutex::new(TestGate::default()), Mutex::new(TestGate::default()), Mutex::new(TestGate::default())],
++            before_latch: [Mutex::new(TestGate::default()), Mutex::new(TestGate::default()), Mutex::new(TestGate::default())],
++            before_registration: Mutex::new(TestGate::default()),
++            after_registration: Mutex::new(TestGate::default()),
++            consuming: Mutex::new(TestGate::default()),
++            before_dispatch: Mutex::new(TestGate::default()),
++            wake: Condvar::new(),
++            registrations: AtomicUsize::new(0),
++            fail_before_publish: AtomicBool::new(false),
++        }
++    }
++}
++
++#[cfg(test)]
++fn test_pause(shared: &Shared, mutex: &Mutex<TestGate>) {
++    let mut gate = mutex.lock().unwrap();
++    gate.entered = true;
++    shared.tests.wake.notify_all();
++    while gate.blocked { gate = shared.tests.wake.wait(gate).unwrap(); }
++}
++
++#[cfg(test)]
++fn test_reader_gate(shared: &Shared, mutex: &Mutex<TestGate>, side: usize) -> Result<(), String> {
++    test_pause(shared, mutex);
++    let gate = mutex.lock().unwrap();
++    if gate.panic { panic!("controlled {} colors reader panic", side_name(side)); }
++    if gate.fail { Err(format!("controlled {} colors reader failure", side_name(side))) } else { Ok(()) }
++}
++
++
++#[cfg(test)]
++std::thread_local! { static FAIL_NEXT_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
++#[cfg(test)]
++pub(crate) fn fail_next_start() { FAIL_NEXT_START.with(|flag| flag.set(true)); }
++
++#[cfg(test)]
++mod cache_peer_tests;
+--- /dev/null
++++ b/src/cache_peer_worker/cache_peer_tests.rs
+@@ -0,0 +1,165 @@
++use super::*;
++use crate::pawn_structure::PawnCache;
++use std::sync::mpsc;
++
++const ROOT: &str = "r3k2r/pp1n1p2/2b1q1p1/3pP3/2BN1P2/1Q3N2/PP4PP/R3K2R w KQkq - 0 1";
++fn fixture() -> (Position, Influence, PawnRequest) {
++    let p = Position::from_fen(ROOT).unwrap();
++    let m = Influence::build(&p);
++    let req = PawnRequest { fresh: false, phase: p.phase(), material: 41,
++        structure_weights: [1331, 719], progress_weights: [811, 1717] };
++    (p, m, req)
++}
++fn worker() -> CachePeerWorker {
++    let mut w = CachePeerWorker::start().unwrap();
++    w.install_cache(&mut Some(PawnCache::new().into_core())).unwrap();
++    w.activate().unwrap();
++    w
++}
++fn dispatch(w: &mut CachePeerWorker) -> DispatchToken {
++    let (p, m, req) = fixture();
++    w.dispatch(&p, &m, req.material, [1771, 333], [919, 2111], req).unwrap()
++}
++fn block(gate: &Mutex<TestGate>) { gate.lock().unwrap().blocked = true; }
++fn entered(shared: &Shared, gate: &Mutex<TestGate>) {
++    let mut g = gate.lock().unwrap();
++    while !g.entered { g = shared.tests.wake.wait(g).unwrap(); }
++}
++fn release(shared: &Shared, gate: &Mutex<TestGate>) {
++    gate.lock().unwrap().blocked = false;
++    shared.tests.wake.notify_all();
++}
++fn settled(shared: &Shared, generation: u64) {
++    while !all_done(shared, generation) && !terminal(shared) { thread::yield_now(); }
++}
++
++#[test]
++fn cache_peer_startup_failure_precedes_actual_cache_transfer() {
++    fn send<T: Send>() {} send::<PawnCacheCore>();
++    assert_eq!(std::mem::size_of::<PawnCacheCore>(),8192);
++    let (p,m,_) = fixture();
++    let mut cache = PawnCache::new();
++    cache.select(&p,&m);
++    for side in 0..3 {
++        for startup in [Startup { fail_spawn: Some(side), ..Startup::default() },
++            Startup { fail_entry: Some(side), ..Startup::default() },
++            Startup { panic_entry: Some(side), ..Startup::default() }] {
++            assert!(CachePeerWorker::start_with(startup).is_err());
++            assert!(cache.select(&p,&m).reused);
++        }
++    }
++}
++
++#[test]
++fn cache_peer_rejected_install_recovers_deposited_actual_core() {
++    let (p,m,_) = fixture();
++    let mut cache = PawnCache::new();
++    cache.select(&p,&m);
++    let mut core = Some(cache.into_core());
++    let mut w = CachePeerWorker::start().unwrap();
++    w.shutdown().unwrap();
++    assert!(w.install_cache(&mut core).is_err());
++    assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
++}
++
++#[test]
++fn cache_peer_color_hint_cannot_retire_pending_pawn_or_reuse_packet() {
++    let mut w = worker();
++    block(&w.shared.tests.in_input[2]);
++    let token = dispatch(&mut w);
++    entered(&w.shared,&w.shared.tests.in_input[2]);
++    while !both_done(&w.shared,token.generation) { thread::yield_now(); }
++    assert!(w.is_complete_now(token).unwrap());
++    assert!(!all_done(&w.shared,token.generation));
++    let shared = Arc::clone(&w.shared);
++    let (tx,rx) = mpsc::channel();
++    let join = thread::spawn(move || { let result=w.complete(); tx.send(()).unwrap(); (w,result) });
++    while shared.tests.registrations.load(Ordering::SeqCst)==0 { thread::yield_now(); }
++    assert!(rx.try_recv().is_err());
++    // Spurious early wake must re-register and retain actual ALL3 predicate.
++    shared.waits.completed.notify_all();
++    release(&shared,&shared.tests.in_input[2]);
++    let (mut w,result) = join.join().unwrap();
++    assert!(!result.unwrap().1.reused);
++    dispatch(&mut w);
++    assert!(w.complete().unwrap().1.reused);
++    w.shutdown().unwrap();
++    assert!(w.take_joined_cache().is_some());
++}
++
++#[test]
++fn cache_peer_abandoned_completed_output_preserves_cache_selection() {
++    let mut w = worker();
++    let token=dispatch(&mut w);
++    settled(&w.shared,token.generation);
++    w.restore_activation(0).unwrap();
++    assert!(w.is_parked());
++    w.activate().unwrap();
++    dispatch(&mut w);
++    assert!(w.complete().unwrap().1.reused);
++    w.shutdown().unwrap();
++    let (p,m,_)=fixture();
++    assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
++}
++
++#[test]
++fn cache_peer_reset_ack_clears_entries_and_restores_nested_depth() {
++    let mut w=worker();
++    w.activate().unwrap();
++    dispatch(&mut w); assert!(!w.complete().unwrap().1.reused);
++    dispatch(&mut w); assert!(w.complete().unwrap().1.reused);
++    w.reset_cache().unwrap();
++    assert_eq!(w.activation_depth(),2);
++    dispatch(&mut w); assert!(!w.complete().unwrap().1.reused);
++    w.shutdown().unwrap();
++    assert!(w.take_joined_cache().is_some());
++}
++
++#[test]
++fn cache_peer_post_selection_panic_preserves_core_and_terminal_close_is_idempotent() {
++    let mut w=worker(); w.activate().unwrap();
++    w.shared.tests.in_input[2].lock().unwrap().panic=true;
++    dispatch(&mut w);
++    assert!(w.complete().is_err());
++    assert!(w.restore_activation(1).is_err());
++    w.restore_activation(2).unwrap();
++    w.restore_activation(0).unwrap();
++    assert_eq!(w.activation_depth(),0);
++    assert!(w.threads.iter().all(Option::is_none));
++    let (p,m,_)=fixture();
++    assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
++}
++
++#[test]
++fn cache_peer_color_failure_does_not_retire_held_pawn_input() {
++    let mut w=worker();
++    block(&w.shared.tests.in_input[2]);
++    block(&w.shared.tests.input[0]);
++    w.shared.tests.input[0].lock().unwrap().fail=true;
++    dispatch(&mut w);
++    entered(&w.shared,&w.shared.tests.in_input[2]);
++    entered(&w.shared,&w.shared.tests.input[0]);
++    release(&w.shared,&w.shared.tests.input[0]);
++    while !terminal(&w.shared) { thread::yield_now(); }
++    let shared=Arc::clone(&w.shared);
++    let (tx,rx)=mpsc::channel();
++    let join=thread::spawn(move || { let result=w.shutdown(); tx.send(()).unwrap(); (w,result) });
++    assert!(rx.try_recv().is_err());
++    assert_eq!(shared.lifecycle.readers[2].state.load(Ordering::Acquire),IDLE);
++    release(&shared,&shared.tests.in_input[2]);
++    let (mut w,result)=join.join().unwrap();
++    assert!(result.is_err());
++    assert!(all_terminal(&shared));
++    let (p,m,_)=fixture();
++    assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
++}
++
++#[test]
++fn cache_peer_epoch_exhaustion_joins_and_returns_actual_core() {
++    let mut w=worker(); dispatch(&mut w); w.complete().unwrap();
++    w.owner.generation=u64::MAX;
++    let (p,m,req)=fixture();
++    assert!(w.dispatch(&p,&m,req.material,[1024;2],[1024;2],req).is_err());
++    assert!(w.threads.iter().all(Option::is_none));
++    assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
++}
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -7,7 +7,7 @@
+ use crate::pawn_structure::{self, PawnCache};
+ use crate::position::Position;
+ use crate::types::{Color, Move, MoveKind, Piece, PieceKind, Square};
+-use crate::{endgame, pawn_progress, pawn_terms, positional_terms};
++use crate::{endgame, positional_terms, pawn_chain};
+ 
+ #[cfg(test)]
+ std::thread_local! {
+@@ -352,7 +352,9 @@
+     pub draw_preference: i32,
+     pub variation_range: u32,
+     weights: Weights,
+-    pawns: PawnCache,
++    pawns: Option<PawnCache>,
++    pawn_poisoned: bool,
++    cache_peer_worker: Option<crate::cache_peer_worker::CachePeerWorker>,
+     requested_threads: usize,
+     full_worker: Option<ActivityShelterWorker>,
+     current_activation_depth: usize,
+@@ -370,7 +372,7 @@
+     #[cfg(feature = "branch-transactions")]
+     pub(crate) fn research_clone(&self) -> Self {
+         assert!(
+-            self.full_worker.is_none() && self.colors_worker.is_none(),
++            self.full_worker.is_none() && self.colors_worker.is_none() && self.cache_peer_worker.is_none(),
+             "branch pilot requires inline evaluation"
+         );
+         Self {
+@@ -379,7 +381,9 @@
+             draw_preference: self.draw_preference,
+             variation_range: self.variation_range,
+             weights: self.weights,
+-            pawns: self.pawns.research_clone(),
++            pawns: Some(self.pawns.as_ref().expect("local cache absent").research_clone()),
++            pawn_poisoned: self.pawn_poisoned,
++            cache_peer_worker: None,
+             requested_threads: self.requested_threads,
+             full_worker: None,
+             current_activation_depth: 0,
+@@ -394,17 +398,17 @@
+ 
+     #[cfg(feature = "branch-transactions")]
+     pub(crate) fn research_pawns(&mut self) -> &mut PawnCache {
+-        &mut self.pawns
++        self.pawns.as_mut().expect("local cache absent")
+     }
+ 
+     #[cfg(feature = "branch-transactions")]
+     pub(crate) fn research_eq(&self, other: &Self) -> bool {
+-        self.stats == other.stats && self.pawns.research_eq(&other.pawns)
++        self.stats == other.stats && self.pawns.as_ref().expect("local cache absent").research_eq(other.pawns.as_ref().expect("local cache absent"))
+     }
+ 
+     #[cfg(feature = "branch-transactions")]
+     pub(crate) fn research_attach_sink(&mut self, sink: Option<crate::branch_journal::Sink>) {
+-        self.pawns.attach_sink(sink);
++        self.pawns.as_mut().expect("local cache absent").attach_sink(sink);
+     }
+ 
+     pub fn new(position: &Position) -> Self {
+@@ -416,7 +420,9 @@
+             weights,
+             draw_preference,
+             variation_range,
+-            pawns: PawnCache::new(),
++            pawns: Some(PawnCache::new()),
++            pawn_poisoned: false,
++            cache_peer_worker: None,
+             requested_threads: 1,
+             full_worker: None,
+             current_activation_depth: 0,
+@@ -432,7 +438,7 @@
+     /// Request a positive total thread budget. Requests above one query the
+     /// configuring thread's permitted affinity before changing configuration.
+     /// Exactly one permitted CPU caps execution at one; otherwise the capacity
+-    /// is min(requested, permitted, 3). Later placement does not change this cap.
++    /// is min(requested, permitted, 4). Later placement does not change this cap.
+     /// The helper inherits allowed affinity and parks outside owned scopes.
+     pub fn set_threads(&mut self, requested: usize) -> Result<(), String> {
+         self.set_threads_with_affinity(requested, crate::thread_budget::permitted_cpus)
+@@ -443,6 +449,7 @@
+         requested: usize,
+         permitted_cpus: impl FnOnce() -> Result<usize, String>,
+     ) -> Result<(), String> {
++        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
+         if requested == 0 {
+             return Err("thread request must be positive".into());
+         }
+@@ -452,9 +459,13 @@
+             match permitted_cpus()? {
+                 0 => return Err("permitted CPU affinity is empty".into()),
+                 1 => 1,
+-                available => requested.min(available).min(3),
++                available => requested.min(available).min(4),
+             }
+         };
++        #[cfg(feature = "branch-transactions")]
++        if configured == 4 {
++            return Err("cache-peer4 excludes branch-transactions journal builds".into());
++        }
+         #[cfg(feature = "child-preparation")]
+         if configured != 1 && self.child_preparation.is_some() {
+             return Err("child preparation and FULL worker cannot be nested".into());
+@@ -463,6 +474,8 @@
+         // failure leaves the current mode/cache intact; no pawn state moves.
+         match configured {
+             1 => {
++                self.recover_cache_peer()?;
++                self.cache_peer_worker = None;
+                 if let Some(worker) = self.full_worker.as_mut() { worker.shutdown()?; }
+                 if let Some(worker) = self.colors_worker.as_mut() { worker.shutdown()?; }
+                 self.full_worker = None;
+@@ -473,6 +486,8 @@
+                     worker.check_running()?;
+                     None
+                 } else { Some(ActivityShelterWorker::start()?) };
++                self.recover_cache_peer()?;
++                self.cache_peer_worker = None;
+                 if let Some(worker) = self.colors_worker.as_mut() { worker.shutdown()?; }
+                 self.colors_worker = None;
+                 if let Some(worker) = replacement { self.full_worker = Some(worker); }
+@@ -482,10 +497,36 @@
+                     worker.check_running()?;
+                     None
+                 } else { Some(crate::colors_worker::ColorsWorker::start()?) };
++                self.recover_cache_peer()?;
++                self.cache_peer_worker = None;
+                 if let Some(worker) = self.full_worker.as_mut() { worker.shutdown()?; }
+                 self.full_worker = None;
+                 if let Some(worker) = replacement { self.colors_worker = Some(worker); }
+             }
++            4 => {
++                if let Some(worker) = self.cache_peer_worker.as_ref() {
++                    worker.check_running()?;
++                } else {
++                    // All three startup acknowledgments precede taking ACTUAL cache.
++                    let mut worker = crate::cache_peer_worker::CachePeerWorker::start()?;
++                    if let Some(old) = self.colors_worker.as_mut() { old.shutdown()?; }
++                    if let Some(old) = self.full_worker.as_mut() { old.shutdown()?; }
++                    self.colors_worker = None;
++                    self.full_worker = None;
++                    let mut core = Some(self.pawns.take().ok_or("local pawn cache absent")?.into_core());
++                    let installed = worker.install_cache(&mut core);
++                    // A cold rejection before transfer leaves this exact core here.
++                    if let Some(core) = core { self.pawns = Some(PawnCache::from_core(core)); }
++                    self.cache_peer_worker = Some(worker);
++                    if let Err(error) = installed {
++                        // Never retry a remotely selected FULL. This cold install
++                        // has no FULL flight, and recovery returns only actual state.
++                        let recovery = self.recover_cache_peer();
++                        if recovery.is_ok() { self.cache_peer_worker = None; }
++                        return Err(recovery.err().unwrap_or(error));
++                    }
++                }
++            }
+             _ => unreachable!(),
+         }
+         self.requested_threads = requested;
+@@ -496,16 +537,18 @@
+ 
+     /// Configured capacity, rather than a claim that both threads run at once.
+     pub fn configured_threads(&self) -> usize {
+-        if self.colors_worker.is_some() { 3 } else if self.full_worker.is_some() { 2 } else { 1 }
++        if self.cache_peer_worker.is_some() { 4 } else if self.colors_worker.is_some() { 3 } else if self.full_worker.is_some() { 2 } else { 1 }
+     }
+ 
+     /// Cold research option; this starts no worker and changes no thread budget.
+     pub fn set_owner_local_inventory(&mut self, enabled: bool) -> Result<(), String> {
++        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
+         self.owner_local_inventory = enabled;
+         Ok(())
+     }
+ 
+     pub fn set_q_owner_local_inventory(&mut self, enabled: bool) -> Result<(), String> {
++        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
+         self.q_owner_local_inventory = enabled;
+         Ok(())
+     }
+@@ -522,8 +565,9 @@
+ 
+     #[cfg(feature = "child-preparation")]
+     pub fn set_child_preparation_budget(&mut self, budget: usize) -> Result<(), String> {
++        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
+         if ![1,2,4].contains(&budget) {return Err("child preparation budget must be1,2,4".into());}
+-        if self.full_worker.is_some() || self.colors_worker.is_some() {return Err("child preparation requires inline FULL mode".into());}
++        if self.full_worker.is_some() || self.colors_worker.is_some() || self.cache_peer_worker.is_some() {return Err("child preparation requires inline FULL mode".into());}
+         if let Some(mut old)=self.child_preparation.take() {old.shutdown()?;}
+         if budget>1 {self.child_preparation=Some(crate::child_preparation::ChildPreparation::start(budget-1)?);}
+         Ok(())
+@@ -561,12 +605,16 @@
+     }
+ 
+     fn full_activation_depth(&self) -> usize {
+-        self.colors_worker.as_ref().map_or(self.current_activation_depth,
+-            |worker| worker.activation_depth())
++        if let Some(worker) = self.cache_peer_worker.as_ref() { worker.activation_depth() } else {
++            self.colors_worker.as_ref().map_or(self.current_activation_depth, |worker| worker.activation_depth())
++        }
+     }
+ 
+     pub(crate) fn open_full_activation(&mut self, checkpoint: &mut FullActivation) -> Result<(), String> {
+-        if let Some(worker) = self.colors_worker.as_mut() {
++        if self.pawn_poisoned { return Err("cache-peer evaluator is terminally poisoned".into()); }
++        if let Some(worker) = self.cache_peer_worker.as_mut() {
++            if let Err(error) = worker.activate() { self.pawn_poisoned = true; return Err(error); }
++        } else if let Some(worker) = self.colors_worker.as_mut() {
+             worker.activate()?;
+         } else if let Some(worker) = self.full_worker.as_ref() {
+             // Mode2 retains its existing guard privately. No guard is created
+@@ -581,7 +629,12 @@
+     }
+ 
+     pub(crate) fn restore_full_activation(&mut self, mut checkpoint: FullActivation) -> Result<(), String> {
+-        if let Some(worker) = self.colors_worker.as_mut() {
++        if let Some(worker) = self.cache_peer_worker.as_mut() {
++            if let Err(error) = worker.restore_activation(checkpoint.saved_depth) {
++                self.pawn_poisoned = true;
++                return Err(error);
++            }
++        } else if let Some(worker) = self.colors_worker.as_mut() {
+             // The worker makes terminal/drained restoration idempotent and
+             // never restores a saved positive depth after terminal shutdown.
+             worker.restore_activation(checkpoint.saved_depth)?;
+@@ -631,7 +684,10 @@
+     /// Research-only reporting after joined shutdown; no protocol output inside
+     /// search and no numerical/statistical reset when a report is requested.
+     pub fn finish_colors_report(&mut self) -> Result<String, String> {
+-        if let Some(worker) = self.colors_worker.as_mut() {
++        if self.cache_peer_worker.is_some() {
++            self.recover_cache_peer()?;
++            Ok(self.cache_peer_worker.as_ref().unwrap().readiness_report())
++        } else if let Some(worker) = self.colors_worker.as_mut() {
+             worker.shutdown()?;
+             Ok(worker.readiness_report())
+         } else {
+@@ -640,7 +696,34 @@
+         }
+     }
+ 
++    fn assert_pawn_healthy(&self) {
++        assert!(!self.pawn_poisoned, "cache-peer evaluator is terminally poisoned");
++        if let Some(worker) = self.cache_peer_worker.as_ref() {
++            worker.check_running().unwrap_or_else(|error| panic!("cache-peer evaluator failed: {error}"));
++        }
++    }
++
++    fn fail_cache_peer(&mut self, error: String) -> ! {
++        self.pawn_poisoned = true;
++        panic!("cache-peer evaluator failed: {error}")
++    }
++
++    fn recover_cache_peer(&mut self) -> Result<(), String> {
++        let Some(worker) = self.cache_peer_worker.as_mut() else { return Ok(()); };
++        let result = worker.shutdown();
++        if self.pawns.is_none() {
++            if let Some(core) = worker.take_joined_cache() { self.pawns = Some(PawnCache::from_core(core)); }
++            else {
++                self.pawn_poisoned = true;
++                return Err("cache-peer lost authoritative core; evaluator terminally poisoned".into());
++            }
++        }
++        if result.is_err() { self.pawn_poisoned = true; }
++        result
++    }
++
+     pub fn begin_search(&mut self, position: &Position) {
++        self.assert_pawn_healthy();
+         #[cfg(feature = "child-preparation")]
+         if let Some(pool)=self.child_preparation.as_mut() {pool.reset();}
+         (
+@@ -649,7 +732,11 @@
+             self.draw_preference,
+             self.variation_range,
+         ) = self.parameters.bind(position);
+-        self.pawns.clear();
++        if let Some(worker) = self.cache_peer_worker.as_mut() {
++            if let Err(error) = worker.reset_cache() { self.fail_cache_peer(error); }
++        } else {
++            self.pawns.as_mut().expect("local pawn cache absent").clear();
++        }
+         self.stats = EvalStats::default();
+     }
+ 
+@@ -791,8 +878,9 @@
+         coherent: bool,
+         inventory: H,
+     ) -> Evaluation {
++        self.assert_pawn_healthy();
+         let standalone = self.full_activation_depth() == 0
+-            && (self.full_worker.is_some() || self.colors_worker.is_some());
++            && (self.full_worker.is_some() || self.colors_worker.is_some() || self.cache_peer_worker.is_some());
+         let prefix = if standalone {
+             self.with_full_activation(|active| active.prefix::<FRESH, HOOK, H>(
+                 node, influence, prepare_enabled, coherent, inventory,
+@@ -812,6 +900,9 @@
+         let position = &node.position;
+         let phase = position.phase();
+         let material = self.root.material(position);
++        if self.cache_peer_worker.is_some() {
++            return self.cache_peer_prefix::<FRESH, HOOK, H>(node, influence, phase, material, prepare_enabled, coherent, inventory);
++        }
+         let colors_token = self.colors_worker.as_mut().map(|worker| worker.dispatch(
+             position, influence, material, self.weights.mobility, self.weights.shelter,
+         ).unwrap_or_else(|error|panic!("colors dispatch failed: {error}")));
+@@ -834,11 +925,13 @@
+                 reused: false,
+             }
+         } else {
+-            self.pawns.select(position, influence)
++            self.pawns.as_mut().expect("local pawn cache absent").select(position, influence)
+         };
+-        let pawn = pawn_terms::compute(position, influence, &selected.structure);
+-        // Keep inline execution at the original chain position. Both routes
+-        // invoke the same numerical kernels and share the composition below.
++        let pawn = pawn_chain::compute(position, influence, phase, material,
++            self.weights.structure, self.weights.progress, selected);
++        // All modes share the complete pawn numerical body. Inline Activity now
++        // follows weighted pawn/progress work; the matched serial control prices
++        // this deliberate instruction-order/source drift.
+         #[cfg(feature = "child-preparation")]
+         let prepared_chain=self.child_preparation.as_mut().and_then(|pool|pool.take_chain(
+             position,influence,material,self.weights.mobility,self.weights.shelter));
+@@ -855,27 +948,8 @@
+         } else {
+             None
+         };
+-        let structure = pawn_progress::structure_weighted(
+-            phase,
+-            pawn.structure,
+-            pawn.piece,
+-            self.weights.structure,
+-        );
+-        // This producer has no state or charged relation work. At a zero final
+-        // phase factor, its weighted result is identically zero.
+-        let progress = if phase.middlegame == 0 && phase.endgame == 0 {
+-            0
+-        } else {
+-            pawn_progress::selected(
+-                position,
+-                influence,
+-                &selected.structure,
+-                phase,
+-                material,
+-                self.weights.progress,
+-            )
+-            .weighted
+-        };
++        let structure = pawn.structure;
++        let progress = pawn.progress;
+         let central = positional_terms::central(influence, phase, self.weights.central);
+         let patterns = positional_terms::patterns(position);
+         let squares = self.root.square_balance_from(position, node.retained.nonking_squares);
+@@ -901,8 +975,37 @@
+         FullPrefix {
+             phase, material, structure, progress, central: central.weighted,
+             bishops: patterns.bishop_coordination, patterns: patterns.opening, squares,
+-            pawn_queries: pawn.relation_queries, pawn_reused: selected.reused, chain,
+-        }
++            pawn_queries: pawn.relation_queries, pawn_reused: pawn.reused, chain,
++        }
++    }
++
++    fn cache_peer_prefix<const FRESH: bool, const HOOK: bool, H: FnOnce(&Position)>(
++        &mut self, node: &Node, influence: &Influence, phase: crate::position::Phase,
++        material: i32, prepare_enabled: bool, coherent: bool, inventory: H,
++    ) -> FullPrefix {
++        let position = &node.position;
++        let request = crate::cache_peer_worker::PawnRequest {
++            fresh: FRESH, phase, material, structure_weights: self.weights.structure,
++            progress_weights: self.weights.progress,
++        };
++        let worker = self.cache_peer_worker.as_mut().unwrap();
++        let result = (|| {
++            let token = worker.dispatch(position, influence, material, self.weights.mobility, self.weights.shelter, request)?;
++            let central = positional_terms::central(influence, phase, self.weights.central);
++            let patterns = positional_terms::patterns(position);
++            let squares = self.root.square_balance_from(position, node.retained.nonking_squares);
++            worker.owner_ready(token)?;
++            // FROZEN policy: color pair only, even while pawn remains pending.
++            if HOOK && prepare_enabled && coherent && !worker.is_complete_now(token)? { inventory(position); }
++            let (chain, pawn) = worker.complete()?;
++            Ok::<_, String>(FullPrefix {
++                phase, material, structure: pawn.structure, progress: pawn.progress,
++                central: central.weighted, bishops: patterns.bishop_coordination,
++                patterns: patterns.opening, squares, pawn_queries: pawn.relation_queries,
++                pawn_reused: pawn.reused, chain,
++            })
++        })();
++        result.unwrap_or_else(|error| self.fail_cache_peer(error))
+     }
+ 
+     fn full_suffix<F: FnOnce(Components), D: FnOnce(FullDetails)>(
+@@ -1012,6 +1115,7 @@
+         in_check: bool,
+         observer: F,
+     ) -> Evaluation {
++        self.assert_pawn_healthy();
+         if DIAGNOSTICS {
+             self.stats.fast += 1;
+         }
+@@ -1475,13 +1579,13 @@
+         let mut evaluator = Evaluator::<true>::new(&first);
+         let mut first_node = Node::root(first, &evaluator.root);
+         evaluator.full(&mut first_node, &first_map, false);
+-        let retained = evaluator.pawns.select(&first, &first_map).structure;
++        let retained = evaluator.pawns.as_mut().unwrap().select(&first, &first_map).structure;
+         let before = evaluator.stats;
+         let mut node = Node::root(collision, &evaluator.root);
+         evaluator.fresh_detailed_observed(&mut node, &collision_map, false, |_| {});
+         assert_eq!(evaluator.stats.pawn_reuses, before.pawn_reuses);
+         assert_eq!(evaluator.stats.pawn_replacements, before.pawn_replacements + 1);
+-        let after = evaluator.pawns.select(&collision, &collision_map);
++        let after = evaluator.pawns.as_mut().unwrap().select(&collision, &collision_map);
+         assert!(after.reused);
+         assert_eq!(after.structure, retained);
+         assert_ne!(after.structure, pawn_structure::fresh(&collision, &collision_map, [1024; 2]));
+@@ -1555,7 +1659,7 @@
+             assert_eq!(evaluator.stats.fast, before.fast + u64::from(D));
+             // A fast probe/populate on the different current identity would have
+             // evicted this same-group first entry. It must still be an exact hit.
+-            assert!(evaluator.pawns.select(&first, &first_map).reused);
++            assert!(evaluator.pawns.as_mut().unwrap().select(&first, &first_map).reused);
+             assert_eq!(evaluator.fast(&node, false), evaluation);
+             let mut repeated = None;
+             evaluator.fast_detailed_observed(&node, false, |details| repeated = Some(details));
+@@ -1593,3 +1697,7 @@
+ #[cfg(test)]
+ #[path = "evaluator/activation_tests.rs"]
+ mod activation_tests;
++
++#[cfg(test)]
++#[path = "evaluator/cache_peer_tests.rs"]
++mod cache_peer_tests;
+--- /dev/null
++++ b/src/evaluator/cache_peer_tests.rs
+@@ -0,0 +1,220 @@
++//! Bounded cache-owner, composed-numerical and real-search controls; source only.
++use super::*;
++use crate::movegen::{self, MoveList};
++use crate::cache_peer_worker::with_forced_readiness;
++
++const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++const MIDDLE: &str = "r3k2r/ppp2ppp/2npbn2/3qp3/3PP3/2N1BN2/PPP2PPP/R2Q1RK1 b kq - 0 10";
++const ENDING: &str = "6k1/5pp1/6p1/3P4/8/2N5/5P2/6K1 w - - 0 40";
++fn position(fen: &str) -> Position { Position::from_fen(fen).unwrap() }
++fn configured<const D: bool>(p: &Position, budget: usize) -> Evaluator<D> {
++    let mut e=Evaluator::new(p);
++    e.set_threads_with_affinity(budget,||Ok(4)).unwrap();
++    e.set_owner_local_inventory(true).unwrap();
++    e.set_q_owner_local_inventory(true).unwrap();
++    e
++}
++fn details<const D: bool>(e: &mut Evaluator<D>, n: &mut Node, map: &Influence, checked: bool, fresh: bool) -> (Evaluation,FullDetails) {
++    let mut d=None;
++    let v=if fresh {e.fresh_detailed_observed(n,map,checked,|x|d=Some(x))}
++        else {e.full_detailed_observed(n,map,checked,|x|d=Some(x))};
++    (v,d.unwrap())
++}
++fn equal_cache<const D: bool>(a:&mut Evaluator<D>,b:&mut Evaluator<D>) {
++    a.set_threads(1).unwrap(); b.set_threads(1).unwrap();
++    assert!(a.pawns.as_ref().unwrap().same_entries(b.pawns.as_ref().unwrap()));
++}
++
++#[cfg(not(feature="branch-transactions"))]
++#[test]
++fn cache_peer_components_supplied_maps_current_root_weights_and_diagnostics_match() {
++    fn verify<const D:bool>() {
++        for root in [position(START),position(MIDDLE)] {
++            for zero in [false,true] {
++                let (mut a,mut b)=(configured::<D>(&root,1),configured::<D>(&root,4));
++                let mut params=Parameters::default();
++                params.own=if zero {[0;11]} else {[133,73,151,87,200,121,19,313,207,251,49]};
++                params.opponent=if zero {[0;11]} else {[91,128,67,142,80,57,183,47,333,107,229]};
++                params.draw=-173; params.average_depth=13;
++                a.parameters=params.clone();b.parameters=params;
++                a.begin_search(&root);b.begin_search(&root);
++                for p in [position(START),position(MIDDLE),position(ENDING)] {
++                    for map in [Influence::build(&p),Influence {profiles:[[255;64],[0;64]]}] {
++                        for (checked,fresh) in [(false,false),(true,false),(false,true)] {
++                            let mut an=Node::root(p,&a.root);let mut bn=Node::root(p,&b.root);
++                            assert_eq!(details(&mut a,&mut an,&map,checked,fresh),details(&mut b,&mut bn,&map,checked,fresh));
++                            assert_eq!(an,bn);assert_eq!(a.stats,b.stats);
++                        }
++                    }
++                }
++                equal_cache(&mut a,&mut b);
++            }
++        }
++    }
++    verify::<true>();verify::<false>();
++}
++
++#[cfg(not(feature="branch-transactions"))]
++#[test]
++fn cache_peer_zero_identity_group_replacement_and_full_collision_chronology_are_exact() {
++    let first=position("7k/6P1/1p1pP3/4pP2/8/2p5/4P3/K7 w - - 0 1");
++    let collision=position("7k/8/2p4P/2p5/7P/1p6/p5PP/K7 w - - 0 1");
++    assert_eq!(first.pawn,collision.pawn);
++    let (mut a,mut b)=(configured::<true>(&first,1),configured::<true>(&first,4));
++    let mut zero=first;zero.pawn=0;
++    let mut group=first;group.pawn=first.pawn.wrapping_add(128);
++    for (p,reused,fresh) in [(zero,true,false),(first,false,false),(collision,true,false),
++        (group,false,false),(first,false,false),(collision,false,true),(first,true,false)] {
++        let map=Influence::build(&p);
++        let mut an=Node::root(p,&a.root);let mut bn=Node::root(p,&b.root);
++        let x=details(&mut a,&mut an,&map,false,fresh);let y=details(&mut b,&mut bn,&map,false,fresh);
++        assert_eq!(x,y);assert_eq!(x.1.pawn_entry_reused,reused);assert_eq!(an,bn);
++    }
++    equal_cache(&mut a,&mut b);
++}
++
++#[cfg(not(feature="branch-transactions"))]
++#[test]
++fn cache_peer_four_three_one_transfer_and_affinity_caps_preserve_actual_entries() {
++    let p=position(MIDDLE);let map=Influence::build(&p);
++    let (mut a,mut b)=(configured::<true>(&p,1),configured::<true>(&p,4));
++    for (requested,allowed,expected) in [(4,4,4),(4,3,3),(4,2,2),(4,1,1),(99,4,4),(3,4,3),(1,4,1)] {
++        b.set_threads_with_affinity(requested,||Ok(allowed)).unwrap();
++        assert_eq!((b.requested_threads(),b.configured_threads()),(requested,expected));
++        assert_eq!(b.pawns.is_none(),expected==4);
++        let mut an=Node::root(p,&a.root);let mut bn=Node::root(p,&b.root);
++        assert_eq!(details(&mut a,&mut an,&map,false,false),details(&mut b,&mut bn,&map,false,false));
++        assert_eq!(a.stats,b.stats);
++    }
++    equal_cache(&mut a,&mut b);
++}
++
++#[cfg(not(feature="branch-transactions"))]
++#[test]
++fn cache_peer_begin_search_remote_clear_and_fast_no_job_are_exact() {
++    let p=position(START);let (mut a,mut b)=(configured::<true>(&p,1),configured::<true>(&p,4));
++    for root in [p,position(MIDDLE),p] {
++        a.begin_search(&root);b.begin_search(&root);
++        let map=Influence::build(&root);
++        let mut an=Node::root(root,&a.root);let mut bn=Node::root(root,&b.root);
++        let x=details(&mut a,&mut an,&map,false,false);let y=details(&mut b,&mut bn,&map,false,false);
++        assert_eq!(x,y);assert!(!y.1.pawn_entry_reused);
++        assert_eq!(a.fast(&an,false),b.fast(&bn,false));assert_eq!(a.stats,b.stats);
++    }
++    let report=b.finish_colors_report().unwrap();
++    assert!(report.contains("\"requestEpoch\":3,\"doneEpochs\":[3,3,3]"));
++    assert!(report.contains("\"cacheRecovered\":true"));
++    equal_cache(&mut a,&mut b);
++}
++
++#[cfg(not(feature="branch-transactions"))]
++#[test]
++fn cache_peer_startup_failure_leaves_live_prior_mode_and_actual_cache() {
++    let p=position(MIDDLE);let map=Influence::build(&p);
++    let (mut a,mut b)=(configured::<true>(&p,1),configured::<true>(&p,3));
++    let mut an=Node::root(p,&a.root);let mut bn=Node::root(p,&b.root);
++    assert_eq!(a.full(&mut an,&map,false),b.full(&mut bn,&map,false));
++    crate::cache_peer_worker::fail_next_start();
++    assert!(b.set_threads_with_affinity(4,||Ok(4)).is_err());
++    assert_eq!(b.configured_threads(),3);assert!(b.pawns.is_some());
++    assert_eq!(details(&mut a,&mut an,&map,false,false),details(&mut b,&mut bn,&map,false,false));
++    equal_cache(&mut a,&mut b);
++}
++
++#[cfg(not(feature="branch-transactions"))]
++#[test]
++fn cache_peer_owner_unwind_abandons_output_without_undoing_completed_selection() {
++    let p=position(MIDDLE);let map=Influence::build(&p);
++    let (mut a,mut b)=(configured::<true>(&p,1),configured::<true>(&p,4));
++    let mut an=Node::root(p,&a.root);let mut bn=Node::root(p,&b.root);
++    a.full(&mut an,&map,false);
++    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        with_forced_readiness(false,||b.full_impl_prepare::<false,true,_,_,_>(
++            &mut bn,&map,false,|_|{},|_|{},true,true,|_|panic!("owner inventory unwind")))
++    }));
++    assert!(result.is_err());assert!(b.cache_peer_worker.as_ref().unwrap().is_parked());
++    assert_eq!(details(&mut a,&mut an,&map,false,false).0,details(&mut b,&mut bn,&map,false,false).0);
++    // Scalar stats were abandoned, but native cache authority was not.
++    equal_cache(&mut a,&mut b);
++}
++
++#[cfg(not(feature="branch-transactions"))]
++#[test]
++fn cache_peer_existing_ordinary_and_q_inventory_rows_preserve_exact_generation() {
++    for p in [position(START),position(ENDING)] {
++        let (mut a,mut b)=(configured::<false>(&p,1),configured::<false>(&p,4));
++        let map=Influence::build(&p);let mut expected=MoveList::new();movegen::generate_legal(&p,&mut expected);
++        let mut actual=MoveList::new();let mut an=Node::root(p,&a.root);let mut bn=Node::root(p,&b.root);
++        let value=a.full(&mut an,&map,false);
++        let (other,prepared)=with_forced_readiness(false,||b.full_ordinary_inventory(&mut bn,&map,false,true,&mut actual));
++        assert!(prepared);assert_eq!(value,other);assert_eq!(an,bn);assert_eq!(actual.as_slice(),expected.as_slice());
++        let mut expected=MoveList::new();crate::tactical::generate_for_search(&p,&mut expected,true);
++        let mut actual=MoveList::new();let mut an=Node::root(p,&a.root);let mut bn=Node::root(p,&b.root);
++        let (mut am,mut bm)=(Some(map),Some(map));
++        let value=a.select_noncheck_for_search(&mut an,-10000,10000,true,&mut am,true);
++        let (other,prepared)=with_forced_readiness(false,||b.select_noncheck_q_inventory(&mut bn,-10000,10000,true,&mut bm,true,true,&mut actual));
++        assert!(prepared);assert_eq!(value,other);assert_eq!(an,bn);assert_eq!(actual.as_slice(),expected.as_slice());
++        equal_cache(&mut a,&mut b);
++    }
++}
++
++#[cfg(not(feature="branch-transactions"))]
++#[test]
++fn cache_peer_actual_search_one_three_four_preserves_n_r_order_and_stop_cleanup() {
++    use crate::{engine::Search,history::SearchHistory,quiescence::Limits};
++    fn run<const D:bool>(budget:usize,limit:Option<u64>)->(String,crate::quiescence::Work) {
++        let p=position(MIDDLE);let mut s=Search::<D>::new(&p);s.config.tts_bytes=65536;
++        s.evaluator.set_threads_with_affinity(budget,||Ok(4)).unwrap();
++        s.evaluator.set_owner_local_inventory(true).unwrap();s.evaluator.set_q_owner_local_inventory(true).unwrap();s.set_tt_prefetch(true);
++        let mut h=SearchHistory::new(&p);let mut scores=Vec::new();
++        let result=s.run_seeded_iterations(p,&mut h,2,Limits {nodes:limit},0x10203040,7,|x|scores.push(x));
++        assert_eq!(h.search_ply(),0);
++        if budget==4 {assert!(s.evaluator.cache_peer_worker.as_ref().unwrap().is_parked());}
++        let outcome=match result {
++            Ok(ref out) => {
++                let iterations:Vec<_>=out.iterations.iter().map(|x|(x.depth,&x.candidates,&x.steps,x.score,&x.pv,x.work)).collect();
++                format!("{:?}",(&out.initial_candidates,out.score,&out.pv,out.work,out.stats,out.evaluations,iterations))
++            }
++            Err(ref error) => format!("error:{error:?}"),
++        };
++        // Integer Debug snapshots preserve ordered candidates/PV/steps and exact
++        // stats; Work is additionally compared as its concrete unrounded type.
++        (format!("{outcome}:{scores:?}:{:?}:{:?}",s.stats,s.evaluator.stats),s.work())
++    }
++    for limit in [None,Some(0),Some(25)] {
++        let a=run::<true>(1,limit);assert_eq!(a,run::<true>(3,limit));assert_eq!(a,run::<true>(4,limit));
++        let a=run::<false>(1,limit);assert_eq!(a,run::<false>(3,limit));assert_eq!(a,run::<false>(4,limit));
++    }
++}
++
++#[test]
++fn cache_peer_terminal_poison_blocks_fast_full_reset_and_reconfiguration() {
++    let p=position(START);let map=Influence::build(&p);let mut e=Evaluator::<false>::new(&p);
++    let mut n=Node::root(p,&e.root);e.pawns=None;e.pawn_poisoned=true;
++    assert!(e.set_threads_with_affinity(1,||Ok(4)).is_err());
++    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||e.fast(&n,false))).is_err());
++    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||e.full(&mut n,&map,false))).is_err());
++    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||e.begin_search(&p))).is_err());
++}
++
++#[cfg(feature="branch-transactions")]
++#[test]
++fn cache_peer_branch_journal_admission_rejects_before_mutation() {
++    let p=position(START);let mut e=Evaluator::<true>::new(&p);
++    e.set_threads_with_affinity(3,||Ok(4)).unwrap();
++    let before=e.pawns.as_ref().unwrap().research_clone();
++    assert!(e.set_threads_with_affinity(4,||Ok(4)).is_err());
++    assert_eq!(e.configured_threads(),3);assert!(!e.pawn_poisoned);
++    assert!(e.pawns.as_ref().unwrap().research_eq(&before));
++}
++
++#[cfg(all(feature="child-preparation",not(feature="branch-transactions")))]
++#[test]
++fn cache_peer_child_preparation_exclusions_remain_bidirectional() {
++    let p=position(START);let mut e=Evaluator::<false>::new(&p);
++    e.set_child_preparation_budget(2).unwrap();
++    assert!(e.set_threads_with_affinity(4,||Ok(4)).is_err());
++    e.finish_child_preparation().unwrap();e.set_threads_with_affinity(4,||Ok(4)).unwrap();
++    assert!(e.set_child_preparation_budget(2).is_err());
++    e.set_threads(1).unwrap();
++}
+--- a/src/evaluator/child_preparation_tests.rs
++++ b/src/evaluator/child_preparation_tests.rs
+@@ -14,7 +14,7 @@
+             s.evaluator.parameters.opponent=[95,104,120,110,98,0,115,80,125,105,90];
+         }
+         b.evaluator.set_child_preparation_budget(2).unwrap();
+-        let mut ha=SearchHistory::new(&position);let mut hb=ha.clone();
++        let mut ha=SearchHistory::new(&position);let mut hb=SearchHistory::new(&position);
+         let x=a.run_seeded_iterations(position,&mut ha,4,Limits::default(),123,31, |_|{}).unwrap();
+         let y=b.run_seeded_iterations(position,&mut hb,4,Limits::default(),123,31, |_|{}).unwrap();
+         assert_eq!((x.score,x.pv,x.work,x.stats,x.evaluations),(y.score,y.pv,y.work,y.stats,y.evaluations));
+--- a/src/evaluator/colors_tests.rs
++++ b/src/evaluator/colors_tests.rs
+@@ -222,20 +222,20 @@
+     let (mut serial, mut worker) = evaluators::<true>(&first);
+     let node = Node::root(first, &serial.root);
+     assert!(!compare(&mut serial, &mut worker, node, &first_map, false, false).details.pawn_entry_reused);
+-    let retained = serial.pawns.select(&first, &first_map).structure;
+-    assert_eq!(worker.pawns.select(&first, &first_map).structure, retained);
++    let retained = serial.pawns.as_mut().unwrap().select(&first, &first_map).structure;
++    assert_eq!(worker.pawns.as_mut().unwrap().select(&first, &first_map).structure, retained);
+     assert_ne!(retained, pawn_structure::fresh(&collision, &collision_map, [1024; 2]));
+     let node = Node::root(collision, &serial.root);
+     assert!(compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
+     compare(&mut serial, &mut worker, node, &collision_map, false, true);
+     assert!(compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
+-    assert_eq!(serial.pawns.select(&collision, &collision_map).structure, retained);
+-    assert_eq!(worker.pawns.select(&collision, &collision_map).structure, retained);
++    assert_eq!(serial.pawns.as_mut().unwrap().select(&collision, &collision_map).structure, retained);
++    assert_eq!(worker.pawns.as_mut().unwrap().select(&collision, &collision_map).structure, retained);
+     serial.begin_search(&collision);
+     worker.begin_search(&collision);
+     let node = Node::root(collision, &serial.root);
+     assert!(!compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
+-    assert_eq!(worker.pawns.select(&collision, &collision_map).structure,
++    assert_eq!(worker.pawns.as_mut().unwrap().select(&collision, &collision_map).structure,
+         pawn_structure::fresh(&collision, &collision_map, [1024; 2]));
+ }
+ 
+@@ -363,10 +363,12 @@
+     assert_eq!((search.requested_threads(),search.configured_threads()),(1,1));
+     let mut session=crate::session::Session::<false>::default();
+     assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(1,1));
+-    session.set_threads(usize::MAX).unwrap();
+-    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(usize::MAX,3));
++    let maximum = if cfg!(feature = "branch-transactions") { 3 } else { usize::MAX };
++    let cap = if cfg!(feature = "branch-transactions") { 3 } else { 4 };
++    session.set_threads(maximum).unwrap();
++    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(maximum,cap));
+     assert!(session.set_threads(0).is_err());
+-    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(usize::MAX,3));
++    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(maximum,cap));
+     session.set_threads(1).unwrap();
+     assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(1,1));
+ }
+--- a/src/evaluator/parallel_tests.rs
++++ b/src/evaluator/parallel_tests.rs
+@@ -222,20 +222,20 @@
+     let (mut serial, mut worker) = evaluators::<true>(&first);
+     let node = Node::root(first, &serial.root);
+     assert!(!compare(&mut serial, &mut worker, node, &first_map, false, false).details.pawn_entry_reused);
+-    let retained = serial.pawns.select(&first, &first_map).structure;
+-    assert_eq!(worker.pawns.select(&first, &first_map).structure, retained);
++    let retained = serial.pawns.as_mut().unwrap().select(&first, &first_map).structure;
++    assert_eq!(worker.pawns.as_mut().unwrap().select(&first, &first_map).structure, retained);
+     assert_ne!(retained, pawn_structure::fresh(&collision, &collision_map, [1024; 2]));
+     let node = Node::root(collision, &serial.root);
+     assert!(compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
+     compare(&mut serial, &mut worker, node, &collision_map, false, true);
+     assert!(compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
+-    assert_eq!(serial.pawns.select(&collision, &collision_map).structure, retained);
+-    assert_eq!(worker.pawns.select(&collision, &collision_map).structure, retained);
++    assert_eq!(serial.pawns.as_mut().unwrap().select(&collision, &collision_map).structure, retained);
++    assert_eq!(worker.pawns.as_mut().unwrap().select(&collision, &collision_map).structure, retained);
+     serial.begin_search(&collision);
+     worker.begin_search(&collision);
+     let node = Node::root(collision, &serial.root);
+     assert!(!compare(&mut serial, &mut worker, node, &collision_map, false, false).details.pawn_entry_reused);
+-    assert_eq!(worker.pawns.select(&collision, &collision_map).structure,
++    assert_eq!(worker.pawns.as_mut().unwrap().select(&collision, &collision_map).structure,
+         pawn_structure::fresh(&collision, &collision_map, [1024; 2]));
+ }
+ 
+@@ -362,10 +362,12 @@
+     assert_eq!((search.requested_threads(),search.configured_threads()),(1,1));
+     let mut session=crate::session::Session::<false>::default();
+     assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(1,1));
+-    session.set_threads(usize::MAX).unwrap();
+-    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(usize::MAX,3));
++    let maximum = if cfg!(feature = "branch-transactions") { 3 } else { usize::MAX };
++    let cap = if cfg!(feature = "branch-transactions") { 3 } else { 4 };
++    session.set_threads(maximum).unwrap();
++    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(maximum,cap));
+     assert!(session.set_threads(0).is_err());
+-    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(usize::MAX,3));
++    assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(maximum,cap));
+     session.set_threads(1).unwrap();
+     assert_eq!((session.requested_threads().unwrap(),session.configured_threads().unwrap()),(1,1));
+ }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -57,3 +57,6 @@
+ pub(crate) mod child_preparation;
+ 
+ pub(crate) mod colors_worker;
++
++mod pawn_chain;
++mod cache_peer_worker;
+--- /dev/null
++++ b/src/pawn_chain.rs
+@@ -0,0 +1,24 @@
++//! One numerical pawn body shared by inline, whole-worker, colors3 and cache-peer4.
++use crate::{pawn_progress, pawn_structure, pawn_terms};
++use crate::influence::Influence;
++use crate::position::{Phase, Position};
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct PawnOutput {
++    pub structure: i32,
++    pub progress: i32,
++    pub relation_queries: u64,
++    pub reused: bool,
++}
++
++pub(crate) fn compute(position: &Position, influence: &Influence, phase: Phase,
++    material: i32, structure_weights: [i32; 2], progress_weights: [i32; 2],
++    selected: pawn_structure::Selection,
++) -> PawnOutput {
++    let pawn = pawn_terms::compute(position, influence, &selected.structure);
++    let structure = pawn_progress::structure_weighted(phase, pawn.structure, pawn.piece, structure_weights);
++    let progress = if phase.middlegame == 0 && phase.endgame == 0 { 0 } else {
++        pawn_progress::selected(position, influence, &selected.structure, phase, material, progress_weights).weighted
++    };
++    PawnOutput { structure, progress, relation_queries: pawn.relation_queries, reused: selected.reused }
++}
+--- a/src/pawn_structure.rs
++++ b/src/pawn_structure.rs
+@@ -64,8 +64,7 @@
+     pub reused: bool,
+ }
+ 
+-#[derive(Clone, Copy)]
+-#[cfg_attr(feature = "branch-transactions", derive(Debug, PartialEq, Eq))]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Retained {
+     identity: u32,
+     structure: PawnStructure,
+@@ -78,8 +77,13 @@
+     };
+ }
+ 
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct PawnCacheCore {
++    groups: [Retained; 128],
++}
++
+ pub struct PawnCache {
+-    groups: [Retained; 128],
++    core: PawnCacheCore,
+     #[cfg(feature = "branch-transactions")]
+     research_sink: Option<crate::branch_journal::Sink>,
+ }
+@@ -87,14 +91,14 @@
+ impl PawnCache {
+     pub const fn new() -> Self {
+         Self {
+-            groups: [Retained::EMPTY; 128],
++            core: PawnCacheCore { groups: [Retained::EMPTY; 128] },
+             #[cfg(feature = "branch-transactions")]
+             research_sink: None,
+         }
+     }
+ 
+     pub fn clear(&mut self) {
+-        self.groups.fill(Retained::EMPTY);
++        self.core.clear();
+     }
+ 
+     pub fn select(&mut self, position: &Position, influence: &Influence) -> Selection {
+@@ -122,32 +126,37 @@
+     where
+         F: FnOnce() -> PawnStructure,
+     {
+-        let retained = &mut self.groups[(identity % 128) as usize];
+-        if retained.identity == identity {
+-            let selection = Selection {
+-                structure: retained.structure,
+-                reused: true,
+-            };
+-            #[cfg(feature = "branch-transactions")]
+-            if let Some(sink) = &self.research_sink {
+-                sink.record(crate::branch_journal::Event::PawnSelect { identity, expected: selection });
+-            }
+-            return selection;
+-        }
+-        let structure = build();
+-        *retained = Retained {
+-            identity,
+-            structure,
+-        };
+-        let selection = Selection {
+-            structure,
+-            reused: false,
+-        };
++        let selection = self.core.select_with_builder(identity, build);
+         #[cfg(feature = "branch-transactions")]
+         if let Some(sink) = &self.research_sink {
+             sink.record(crate::branch_journal::Event::PawnSelect { identity, expected: selection });
+         }
+         selection
++    }
++}
++
++impl PawnCache {
++    #[cfg(test)]
++    pub(crate) fn same_entries(&self, other: &Self) -> bool { self.core == other.core }
++    pub(crate) fn into_core(self) -> PawnCacheCore { self.core }
++    pub(crate) fn from_core(core: PawnCacheCore) -> Self {
++        Self { core, #[cfg(feature = "branch-transactions")] research_sink: None }
++    }
++}
++
++impl PawnCacheCore {
++    pub(crate) fn clear(&mut self) { self.groups.fill(Retained::EMPTY); }
++    pub(crate) fn select(&mut self, position: &Position, influence: &Influence) -> Selection {
++        self.select_with_builder(position.pawn, || fresh(position, influence, [1024; 2]))
++    }
++    fn select_with_builder<F: FnOnce() -> PawnStructure>(&mut self, identity: u32, build: F) -> Selection {
++        let retained = &mut self.groups[(identity % 128) as usize];
++        if retained.identity == identity {
++            return Selection { structure: retained.structure, reused: true };
++        }
++        let structure = build();
++        *retained = Retained { identity, structure };
++        Selection { structure, reused: false }
+     }
+ }
+ 
+@@ -158,11 +167,11 @@
+     }
+ 
+     pub(crate) fn research_clone(&self) -> Self {
+-        Self { groups: self.groups, research_sink: None }
++        Self { core: PawnCacheCore { groups: self.core.groups }, research_sink: None }
+     }
+ 
+     pub(crate) fn research_eq(&self, other: &Self) -> bool {
+-        self.groups == other.groups
++        self.core.groups == other.core.groups
+     }
+ 
+     pub(crate) fn research_bytes(&self) -> usize {
+@@ -178,7 +187,7 @@
+ 
+     /// Intentional conflict fixture; never used by branch execution or replay.
+     pub(crate) fn research_overwrite_slot(&mut self, identity: u32, structure: PawnStructure) {
+-        self.groups[(identity % 128) as usize] = Retained { identity, structure };
++        self.core.groups[(identity % 128) as usize] = Retained { identity, structure };
+     }
+ }
+ 

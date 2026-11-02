@@ -199,3 +199,16 @@ or a current-PGO-image percentage. No fourth worker was built. The distinct
 add one demanded pawn/cache producer and preserve color-only inventory readiness.
 No new native lane has begun. Retained images
 and main remain unchanged.
+
+
+The isolated cache-peer4 source now passes38 focused executions (19 retained and
+19 completed after test-only child-preparation fixture repairs). One generic
+source03 binary42135c06 is built and separately admitted. The original900s
+combined attempt is **incomplete and failed**: it reached no search or idle
+measurement; its saved admission/terminal reparse completed after that deadline.
+The test fixtures and build-adapter metadata handling required repair; no
+production correction or successful build repeat was needed. All failures and
+three source snapshots remain preserved. A separate measurement-only job is
+selected for the never-started60+5 lives, reusing the exact checks and image with
+its own declared600s clock. Its work will not be claimed within the failed900s
+attempt, and no four-thread speed result exists yet.
