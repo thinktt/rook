@@ -1,0 +1,30 @@
+--- a/src/quiescence.rs
++++ b/src/quiescence.rs
+@@ -278,7 +278,7 @@
+             self.charge_node(history)?;
+             let ply = entry.ply;
+             self.pv_len[ply] = 0;
+-            let position = node.position;
++            let position = &node.position;
+             let checked = checked.unwrap_or_else(|| movegen::in_check(&position, position.side));
+             if O::ENABLED {
+                 frame = observer.enter(&position, entry, history.previous_move(),
+@@ -337,6 +337,9 @@
+                 (value.score, value.score, value.upper)
+             };
+ 
++            // Evaluation mutates retained state only. Borrow the unchanged
++            // position after that mutable selection, through the child loop.
++            let position = &node.position;
+             if checked {
+                 if replies_available {
+                     if DIAGNOSTICS {
+@@ -377,7 +380,7 @@
+             #[cfg(feature = "branch-transactions")]
+             if let (Some(sink), Some(input)) = (order_journal, order_input) {
+                 sink.record(crate::branch_journal::Event::OrderQ {
+-                    position,
++                    position: *position,
+                     input,
+                     expected: self.candidates[ply].as_slice().to_vec(),
+                 });

@@ -18,7 +18,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Latest completed observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
-| Current investigation | Q entry Position-borrow compiler discriminator; preserve checker9287 and the repeated full54 result while testing whether an actual 160-byte entry copy can be removed |
+| Current investigation | [Q entry Position borrow](experiments/multicore-feasibility/q-entry-position-borrow/report.md) removed the actual 160-byte entry copy and passed 51 test executions; preparing a matched generic screen, with no speed claim yet |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
@@ -133,6 +133,14 @@ publication/copy/retirement costs remain unpriced. Four test/adapter failures an
 their repairs are preserved under the original 900s clock; successful tests/build
 were reused and neither replay was repeated. This diagnostic uses source70
 before checker reuse and supplies no current-image performance claim.
+
+The [Q entry borrow compiler discriminator](experiments/multicore-feasibility/q-entry-position-borrow/report.md)
+changes only the lifetime of shared Position borrows around unchanged evaluation.
+The generic candidate removes the entry 160-byte snapshot without replacing it
+with scalar/vector transport; Q fixed locals fall from 1208 to 1064 bytes.
+Child and Position-transition machine bodies remain identical. All 51 selected
+test executions passed. Exact generic `fa49d19c` is preserved for a matched
+screen; no replay timing, PGO result or new qualification follows yet.
 
 The [unchecked-Q safety count](experiments/multicore-feasibility/q-early-safety-count/report.md)
 found 1,695 potentially avoidable probes against 265,279 additional safety
