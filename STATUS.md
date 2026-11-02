@@ -17,8 +17,8 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Fidelity scope | New checker image: 60 focused checks and full54 replay checks. Earlier images passed their own local regular12/session checks; the prefetch generic companion passed mandatory fixtures in default-one-thread mode. New-image broader qualification remains open. |
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
-| Latest completed lane | [Exact-image mirrored repeat](experiments/multicore-feasibility/q-checker-handoff-repeat/report.md): all 216 replays and the saved-data audit passed; no rebuild or retraining |
-| Next direction | Bounded [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/plan.md) as a fourth-helper opportunity filter; no worker built |
+| Latest completed observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
+| Current investigation | Q entry Position-borrow compiler discriminator; preserve checker9287 and the repeated full54 result while testing whether an actual 160-byte entry copy can be removed |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
@@ -122,6 +122,17 @@ Its mean full54 is 57.598582s versus 57.770969s; pooled CPU is 0.295% lower.
 Forty pooled cases improve, while 24 improve in both passes. These fixed mirrored
 observations support retaining the candidate provisionally without a significance
 or general-speed claim; its own broader behavioral qualification is still open.
+
+The [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md)
+completed two exact original replays with four focused and seven TT controls.
+The selected later row reached a native reply probe in 24.23% of 101,162
+intervals on35 and 55.89% of 409,616 intervals on43. At least 97.75% of hit
+intervals visited fewer than eight preceding-child nodes. Counts establish a
+substantial cohort on43, but logical work is not elapsed slack; kernel and
+publication/copy/retirement costs remain unpriced. Four test/adapter failures and
+their repairs are preserved under the original 900s clock; successful tests/build
+were reused and neither replay was repeated. This diagnostic uses source70
+before checker reuse and supplies no current-image performance claim.
 
 The [unchecked-Q safety count](experiments/multicore-feasibility/q-early-safety-count/report.md)
 found 1,695 potentially avoidable probes against 265,279 additional safety
