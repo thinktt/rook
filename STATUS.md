@@ -18,7 +18,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Latest completed observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
-| Current investigation | [Q entry-borrow generic screen](experiments/multicore-feasibility/q-entry-position-borrow-screen/screen-report.md) passed 60 lives; summed case medians improve 0.334% at one thread and 0.691% at three, with overlapping ranges. Unchanged own-PGO/full54 preparation is selected; 9287 remains the PGO leader. |
+| Current investigation | [Q entry-borrow generic screen](experiments/multicore-feasibility/q-entry-position-borrow-screen/screen-report.md) passed 60 lives; summed case medians improve 0.334% at one thread and 0.691% at three, with overlapping ranges. Its [own-PGO/full54 plan](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/plan.md) is frozen; 9287 remains the PGO leader pending results. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
@@ -142,8 +142,9 @@ Child and Position-transition machine bodies remain identical. All 51 selected
 test executions passed. The subsequent [matched generic screen](experiments/multicore-feasibility/q-entry-position-borrow-screen/screen-report.md)
 passed 60 lives/700 posts: summed case medians improve 0.334% at one thread and
 0.691% at three. All three mode3 medians improve; every matched range overlaps.
-Exact generic `fa49d19c` is preserved for unchanged own-PGO/full54, with no source
-retune, current full54 best, qualification or adoption implied.
+Exact generic `fa49d19c` is preserved for unchanged own-PGO/full54; current PGO
+leader9287 and all earlier baselines remain preserved. Qualification and adoption
+remain open.
 
 The [unchecked-Q safety count](experiments/multicore-feasibility/q-early-safety-count/report.md)
 found 1,695 potentially avoidable probes against 265,279 additional safety
