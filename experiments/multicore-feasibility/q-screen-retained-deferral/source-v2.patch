@@ -1,0 +1,474 @@
+diff --git a/src/engine.rs b/src/engine.rs
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -75,6 +75,9 @@
+     pub(crate) tt_prefetch_test_calls: usize,
+     // Valid only inside a guarded owned-root call; never a Node certificate.
+     coherent_geometry: bool,
++    // Separate retained ancestry: established only after an owned root is
++    // initialized. Geometry validity alone never grants this permit.
++    q_retained_ancestry: bool,
+     pub(crate) pv: [[Move; PLIES]; PLIES],
+     pub(crate) pv_len: [usize; PLIES],
+     pub(crate) stats: Stats,
+@@ -185,6 +188,7 @@
+             #[cfg(test)]
+             tt_prefetch_test_calls: self.tt_prefetch_test_calls,
+             coherent_geometry: self.coherent_geometry,
++            q_retained_ancestry: false,
+             pv: self.pv,
+             pv_len: self.pv_len,
+             stats: self.stats,
+@@ -252,6 +256,7 @@
+             #[cfg(test)]
+             tt_prefetch_test_calls: 0,
+             coherent_geometry: false,
++            q_retained_ancestry: false,
+             pv: [[Move::NONE; PLIES]; PLIES],
+             pv_len: [0; PLIES],
+             stats: Stats::default(),
+@@ -395,6 +400,7 @@
+             #[cfg(test)]
+             tt_prefetch_test_calls,
+             coherent_geometry: _,
++            q_retained_ancestry: _,
+             pv,
+             pv_len,
+             stats,
+@@ -417,6 +423,7 @@
+                 #[cfg(test)]
+                 tt_prefetch_test_calls,
+                 coherent_geometry: false,
++                q_retained_ancestry: false,
+                 pv,
+                 pv_len,
+                 stats,
+@@ -431,9 +438,11 @@
+ 
+     pub(crate) fn clear_geometry_permission(&mut self) {
+         self.coherent_geometry = false;
++        self.q_retained_ancestry = false;
+     }
+ 
+     pub(crate) fn bind_geometry_permission(&mut self, position: &Position) {
++        self.q_retained_ancestry = false;
+         self.coherent_geometry = position.validate().is_ok();
+     }
+ 
+@@ -441,6 +450,22 @@
+     pub(crate) fn geometry_permission(&self) -> bool {
+         self.coherent_geometry
+     }
++
++    /// Called only by the two actual owned-root drivers after their fresh
++    /// root/full initialization; never by the public root-returning helper.
++    pub(crate) fn bind_q_retained_ancestry(&mut self, root: &crate::evaluator::Node) {
++        self.q_retained_ancestry = !DIAGNOSTICS
++            && !cfg!(any(feature = "branch-transactions", feature = "child-preparation"))
++            && self.coherent_geometry
++            && root.retained.age == 0
++            && root.retained.nonking_squares
++                == self.evaluator.root.nonking_square_balance(&root.position);
++    }
++
++    #[inline]
++    pub(crate) fn q_retained_ancestry(&self) -> bool { self.q_retained_ancestry }
++
++    pub(crate) fn clear_q_retained_ancestry(&mut self) { self.q_retained_ancestry = false; }
+ 
+     pub(crate) fn ensure_table(&mut self) -> Result<(), String> {
+         if self.remembered.is_none() || self.table_bytes != self.config.tts_bytes {
+diff --git a/src/evaluator.rs b/src/evaluator.rs
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -47,6 +47,23 @@
+     }
+ 
+     pub fn child(&self, root: &RootContext, movement: Move) -> Self {
++        // Preserve the original order: nonking arithmetic, Position application,
++        // then wrapping age and inherited fields. Public/seeded callers keep it.
++        let nonking = self.child_nonking_squares(root, movement);
++        Self {
++            position: self.position.played_unchecked(movement),
++            retained: Retained {
++                nonking_squares: nonking,
++                age: self.retained.age.wrapping_add(1),
++                ..self.retained
++            },
++        }
++    }
++
++    /// Same original arithmetic, separated only for the private Q screen.
++    /// This method grants no Position or retained-ancestry certificate.
++    #[inline]
++    pub(crate) fn child_nonking_squares(&self, root: &RootContext, movement: Move) -> i32 {
+         let moving = self.position.board[movement.from().0 as usize];
+         let victim_square = if movement.kind() == MoveKind::EnPassant {
+             Square(if moving.color() == Color::White {
+@@ -81,14 +98,7 @@
+             nonking +=
+                 square_value(root, rook, Square(to)) - square_value(root, rook, Square(from));
+         }
+-        Self {
+-            position: self.position.played_unchecked(movement),
+-            retained: Retained {
+-                nonking_squares: nonking,
+-                age: self.retained.age.wrapping_add(1),
+-                ..self.retained
+-            },
+-        }
++        nonking
+     }
+ 
+     pub fn null_child(&self) -> Self {
+diff --git a/src/ordinary.rs b/src/ordinary.rs
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -584,6 +584,7 @@
+         self.ensure_table().map_err(Error::Table)?;
+         self.bind_geometry_permission(&position);
+         let (root, root_influence) = self.prepare_root_with_influence(position);
++        self.bind_q_retained_ancestry(&root);
+         let root_checked = movegen::in_check(&position, position.side);
+         let mut roots = MoveList::new();
+         movegen::generate_legal(&position, &mut roots);
+diff --git a/src/quiescence.rs b/src/quiescence.rs
+--- a/src/quiescence.rs
++++ b/src/quiescence.rs
+@@ -131,6 +131,31 @@
+     fn leave(&mut self, _: (), _: Retained, _: i32, _: &[Move], _: Work) {}
+ }
+ 
++// One iteration-local payload. No uninitialized retained state or second
++// Position transition is needed on the deferred route.
++enum ScreenedChild {
++    Original(Node),
++    Position(Position),
++}
++impl ScreenedChild {
++    fn position(&self) -> &Position {
++        match self { Self::Original(node) => &node.position, Self::Position(position) => position }
++    }
++    fn into_node(self, parent: &Node, root: &crate::evaluation::RootContext, movement: Move) -> Node {
++        match self {
++            Self::Original(node) => node,
++            Self::Position(position) => Node {
++                position,
++                retained: Retained {
++                    nonking_squares: parent.child_nonking_squares(root, movement),
++                    age: parent.retained.age.wrapping_add(1),
++                    ..parent.retained
++                },
++            },
++        }
++    }
++}
++
+ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Quiescence<DIAGNOSTICS, H> {
+     /// Begin one fresh ordinary-search lifetime and fully evaluate its root.
+     /// This preparation's relation work is excluded by `search_subtree`.
+@@ -147,6 +172,7 @@
+         &mut self,
+         position: Position,
+     ) -> (Node, crate::influence::Influence) {
++        self.clear_q_retained_ancestry();
+         self.evaluator.begin_search(&position);
+         self.learning.clear();
+         if let Some(table) = &mut self.remembered {
+@@ -383,6 +409,8 @@
+                 });
+             }
+             if O::ENABLED { observer.ordered(); }
++            #[cfg(test)]
++            q_screen_retained_tests::inventory(ply, self.candidates[ply].as_slice());
+ 
+             let previous = history.previous_move();
+             let king = position.piece_squares(position.side, PieceKind::King)[0];
+@@ -466,19 +494,34 @@
+                             continue;
+                         }
+                         if !double_check && !recapture {
+-                            let child = node.child(&self.evaluator.root, movement);
+-                            history.push(&child.position, Some(movement));
++                            let defer_retained = !DIAGNOSTICS && !O::ENABLED
++                                && self.q_retained_ancestry()
++                                && !cfg!(any(feature = "branch-transactions", feature = "child-preparation"));
++                            #[cfg(test)]
++                            let defer_retained = defer_retained && !q_screen_retained_tests::original_requested();
++                            let child = if defer_retained {
++                                ScreenedChild::Position(node.position.played_unchecked(movement))
++                            } else {
++                                ScreenedChild::Original(node.child(&self.evaluator.root, movement))
++                            };
++                            #[cfg(test)]
++                            q_screen_retained_tests::screen(ply, movement, node, &child, &self.evaluator.root);
++                            history.push(child.position(), Some(movement));
+                             let repeats = history.repetition_count(true) > 0;
+                             if !repeats {
+                                 if DIAGNOSTICS {
+                                     self.stats.reply_probes += 1;
+                                 }
+                                 let replies = movegen::legal_replies_up_to_two(
+-                                    &child.position,
++                                    child.position(),
+                                     &mut self.candidates[ply + 1],
+                                 );
++                                #[cfg(test)]
++                                q_screen_retained_tests::probe(ply, movement, replies);
+                                 if replies > 1 {
+                                     history.pop();
++                                    #[cfg(test)]
++                                    q_screen_retained_tests::reply2(ply, movement);
+                                     continue;
+                                 }
+                                 complete_replies = true;
+@@ -500,8 +543,16 @@
+                         continue;
+                     }
+                 }
+-                let mut child =
+-                    prepared_child.unwrap_or_else(|| node.child(&self.evaluator.root, movement));
++                #[cfg(test)]
++                let deferred = matches!(&prepared_child, Some(ScreenedChild::Position(_)));
++                #[cfg(test)]
++                let reused = prepared_child.is_some();
++                let mut child = match prepared_child {
++                    Some(child) => child.into_node(node, &self.evaluator.root, movement),
++                    None => node.child(&self.evaluator.root, movement),
++                };
++                #[cfg(test)]
++                q_screen_retained_tests::admit(ply, movement, reused, deferred, node, &child, &self.evaluator.root);
+                 let capture_exception = policy::capture_exception(&position, &movement);
+                 history.push(&child.position, Some(movement));
+                 if DIAGNOSTICS {
+@@ -960,3 +1011,6 @@
+     }
+ 
+ }
++
++#[cfg(test)]
++mod q_screen_retained_tests;
+diff --git a/src/timed.rs b/src/timed.rs
+--- a/src/timed.rs
++++ b/src/timed.rs
+@@ -513,6 +513,7 @@
+         self.ensure_table().map_err(Error::Table)?;
+         self.bind_geometry_permission(&position);
+         let (root, influence) = self.prepare_root_with_influence(position);
++        self.bind_q_retained_ancestry(&root);
+         let checked = movegen::in_check(&position, position.side);
+         let mut legal = MoveList::new();
+         movegen::generate_legal(&position, &mut legal);
+diff --git a/src/quiescence/q_screen_retained_tests.rs b/src/quiescence/q_screen_retained_tests.rs
+--- /dev/null
++++ b/src/quiescence/q_screen_retained_tests.rs
+@@ -0,0 +1,209 @@
++//! Actual Q/owned-root controls. Switches, allocations and witnesses are test-only.
++use super::*;
++use crate::{colors_worker::with_forced_readiness, evaluation::RootContext,
++    engine::Search, types::{MoveKind, PieceKind, Square}};
++use std::cell::{Cell,RefCell};
++
++#[derive(Clone,Debug)]
++struct Event { phase:u8, ply:usize, movement:Move, deferred:bool, reused:bool,
++    position:Option<Position>, retained:Option<Retained>, replies:Option<usize> }
++thread_local! {
++    static ORIGINAL:Cell<bool>=const{Cell::new(false)};
++    static TRACE:RefCell<Option<Vec<Event>>>=const{RefCell::new(None)};
++}
++pub(super) fn original_requested()->bool {ORIGINAL.with(Cell::get)}
++fn push(event:Event){TRACE.with(|t|{if let Some(v)=t.borrow_mut().as_mut(){assert!(v.len()<131072);v.push(event);}});}
++pub(super) fn screen(ply:usize,movement:Move,parent:&Node,child:&ScreenedChild,root:&RootContext){
++    TRACE.with(|t|if t.borrow().is_some(){
++        let expected=parent.child(root,movement);assert_eq!(*child.position(),expected.position);
++        if let ScreenedChild::Original(node)=child{assert_eq!(*node,expected);}
++    });
++    push(Event{phase:0,ply,movement,deferred:matches!(child,ScreenedChild::Position(_)),reused:false,
++        position:Some(*child.position()),retained:match child{ScreenedChild::Original(n)=>Some(n.retained),_=>None},replies:None});
++}
++pub(super) fn reply2(ply:usize,movement:Move){push(Event{phase:1,ply,movement,deferred:false,reused:false,position:None,retained:None,replies:None});}
++pub(super) fn inventory(ply:usize,moves:&[Move]){for &movement in moves{push(Event{phase:3,ply,movement,deferred:false,reused:false,position:None,retained:None,replies:None});}}
++pub(super) fn probe(ply:usize,movement:Move,replies:usize){push(Event{phase:4,ply,movement,deferred:false,reused:false,position:None,retained:None,replies:Some(replies)});}
++pub(super) fn admit(ply:usize,movement:Move,reused:bool,deferred:bool,parent:&Node,child:&Node,root:&RootContext){
++    TRACE.with(|t|if t.borrow().is_some(){assert_eq!(*child,parent.child(root,movement));});
++    push(Event{phase:2,ply,movement,deferred,reused,position:Some(child.position),retained:Some(child.retained),replies:None});
++}
++fn route<R>(original:bool,f:impl FnOnce()->R)->(R,Vec<Event>){
++    struct Clear;
++    impl Drop for Clear{fn drop(&mut self){ORIGINAL.with(|x|x.set(false));TRACE.with(|x|{x.borrow_mut().take();});}}
++    assert!(!original_requested());ORIGINAL.with(|x|x.set(original));
++    TRACE.with(|x|{assert!(x.borrow().is_none());*x.borrow_mut()=Some(Vec::new());});
++    let _clear=Clear;let result=f();let events=TRACE.with(|x|x.borrow_mut().take().unwrap());(result,events)
++}
++fn enabled()->bool{!cfg!(any(feature="branch-transactions",feature="child-preparation"))}
++
++#[derive(Default,Debug,PartialEq,Eq)]
++struct Events(Vec<String>);
++impl Observer for Events {
++    const ENABLED:bool=true;type Parent=Retained;type Frame=usize;
++    fn parent(r:&Retained)->Retained{*r}
++    fn enter(&mut self,p:&Position,e:Entry,m:Option<Move>,parent:Retained,r:Retained,c:bool,w:Work)->usize{
++        let i=self.0.len();self.0.push(format!("enter {p:?} {e:?} {m:?} {parent:?} {r:?} {c:?} {w:?}"));i
++    }
++    fn stage(&mut self,s:EvaluationStage){self.0.push(format!("stage {s:?}"));}
++    fn ordered(&mut self){self.0.push("ordered".into());}
++    fn leave(&mut self,f:usize,r:Retained,s:i32,pv:&[Move],w:Work){self.0.push(format!("leave {f} {r:?} {s} {pv:?} {w:?}"));}
++}
++struct Run<const D:bool>{search:Search<D>,node:Node,history:SearchHistory,value:Result<i32,Stopped>,trace:Vec<Event>,events:Events}
++const SCREEN:&str="7k/7p/5KQ1/8/8/8/8/8 w - - 0 1";
++const REPLY2:&str="7k/8/8/8/8/8/1R6/K7 w - - 0 1";
++const CHECKED:&str="4r2k/8/8/8/Q7/8/8/4K3 w - - 0 1";
++const PROMOTION:&str="1r5k/P7/8/8/8/8/8/7K w - - 0 1";
++const EP:&str="7k/8/8/3pP3/8/8/8/K7 w - d6 0 1";
++fn entry()->Entry{Entry{ply:1,target:1,iteration_depth:1,lower:-10000,upper:10000,analysis:0,capture_exception:false}}
++
++fn run<const D:bool>(fen:&str,tokens:&[&str],original:bool,owned:bool,observed:bool,budget:usize,limit:Option<u64>,seeded:bool)->Run<D>{
++    let position=Position::from_fen(fen).unwrap();position.validate().unwrap();let previous=position.null_child();
++    let mut search=Search::<D>::new(&position);search.config.tts_bytes=65536;search.set_threads(budget).unwrap();
++    search.evaluator.set_owner_local_inventory(true).unwrap();search.evaluator.set_q_owner_local_inventory(true).unwrap();
++    search.bind_geometry_permission(&position);let(mut node,_)=search.prepare_root_with_influence(position);
++    if owned {search.bind_q_retained_ancestry(&node);} // controlled initialized-root fixture only
++    if seeded {node.retained.nonking_squares+=7;node.retained.positional=123;node.retained.pawn_progress=-17;node.retained.age=255;}
++    let mut history=SearchHistory::new(&previous);history.push(&position,None);
++    let before=(history.search_ply(),history.pre_root_len(),history.search_path().to_vec(),history.repetition_count(true));
++    let mut legal=MoveList::new();movegen::generate_legal(&position,&mut legal);
++    for token in tokens{assert!(legal.as_slice().iter().any(|m|m.to_string()==*token),"target must be legal");}
++    // Unchecked Q regenerates its normal tactical inventory. Checked Q alone
++    // can consume the complete native legal row via replies_available.
++    let checked=movegen::in_check(&position,position.side);
++    if checked{search.candidates[1]=legal;}
++    let parent=node.retained;let mut events=Events::default();let e=entry();
++    search.begin_owned_sequence(Limits{nodes:limit});
++    let(value,trace)=route(original,||with_forced_readiness(false,||{
++        if !owned {
++            if observed {search.search_subtree_observed(&mut node,&mut history,e,Limits{nodes:limit},&parent,&mut events).map(|o|o.score)}
++            else {search.search_subtree(&mut node,&mut history,e,Limits{nodes:limit}).map(|o|o.score)}
++        }else if observed {search.test_visit_q_observed_activated(&mut node,&mut history,e,Some(checked),checked,parent,&mut events)}
++        else {search.test_visit_q_activated(&mut node,&mut history,e,Some(checked),checked)}
++    }));
++    assert_eq!(node.position,position);assert_eq!((history.search_ply(),history.pre_root_len(),history.search_path().to_vec(),history.repetition_count(true)),before);
++    assert!(!search.q_retained_ancestry());assert!(!search.geometry_permission());
++    Run{search,node,history,value,trace,events}
++}
++fn equal_search<const D:bool>(a:&Search<D>,b:&Search<D>){
++    assert_eq!(a.work(),b.work());assert_eq!(a.stats,b.stats);assert_eq!(a.evaluator.stats,b.evaluator.stats);
++    assert_eq!(a.learning.history,b.learning.history);assert_eq!(a.learning.killers,b.learning.killers);assert_eq!(a.learning.total,b.learning.total);
++    assert_eq!(a.pv,b.pv);assert_eq!(a.pv_len,b.pv_len);assert_eq!(a.extension_flags,b.extension_flags);
++    for(x,y)in a.candidates.iter().zip(b.candidates.iter()){assert_eq!(x.as_slice(),y.as_slice());}
++    assert_eq!(a.remembered.as_ref().map(|t|t.tt_prefetch_test_state()),b.remembered.as_ref().map(|t|t.tt_prefetch_test_state()));
++}
++fn equal<const D:bool>(a:&Run<D>,b:&Run<D>){
++    assert_eq!(a.value,b.value);assert_eq!(a.node,b.node);assert_eq!(a.events,b.events);equal_search(&a.search,&b.search);
++    assert_eq!(a.history.search_path(),b.history.search_path());assert_eq!(a.history.search_ply(),b.history.search_ply());
++    let projection=|r:&Run<D>|r.trace.iter().map(|v|(v.phase,v.ply,v.movement,v.reused,v.position,if v.phase==2{v.retained}else{None},v.replies)).collect::<Vec<_>>();
++    assert_eq!(projection(a),projection(b));
++    #[cfg(feature="branch-transactions")]assert_eq!(a.history,b.history);
++}
++fn target<'a,const D:bool>(run:&'a Run<D>,token:&str)->Vec<&'a Event>{
++    assert!(run.trace.iter().any(|v|v.phase==3&&v.ply==1&&v.movement.to_string()==token),"target must occur in actual ordered inventory");
++    run.trace.iter().filter(|v|v.ply==1&&v.movement.to_string()==token&&v.phase!=3&&v.phase!=4).collect()
++}
++fn probe_target<const D:bool>(run:&Run<D>,token:&str)->usize{
++    let probes=run.trace.iter().filter(|v|v.phase==4&&v.ply==1&&v.movement.to_string()==token).collect::<Vec<_>>();assert_eq!(probes.len(),1);probes[0].replies.unwrap()
++}
++
++#[test]
++fn q_screen_retained_actual_reply2_discard_and_accepted_position_reuse(){
++    for(fen,token,rejected)in[(REPLY2,"b2b8",true),(SCREEN,"g6g7",false)]{
++        let a=run::<false>(fen,&[token],false,true,false,1,None,false);let b=run::<false>(fen,&[token],true,true,false,1,None,false);equal(&a,&b);assert!(a.value.is_ok());
++        let events=target(&a,token);let screens=events.iter().copied().filter(|v|v.phase==0).collect::<Vec<_>>();assert_eq!(screens.len(),1);
++        assert_eq!(screens[0].deferred,enabled());assert_eq!(screens[0].retained.is_none(),enabled());
++        if rejected{assert!(events.iter().any(|v|v.phase==1));assert!(!events.iter().any(|v|v.phase==2));assert_eq!(probe_target(&a,token),2);}
++        else{let admitted=events.iter().find(|v|v.phase==2).unwrap();assert!(admitted.reused);assert_eq!(admitted.deferred,enabled());assert_eq!(admitted.position,screens[0].position);assert!(admitted.retained.is_some());assert_eq!(probe_target(&a,token),0);}
++    }
++}
++
++#[test]
++fn q_screen_retained_actual_owned_root_parity_witnesses_both_routes(){
++    let mut discarded=false;let mut admitted=false;
++    for budget in[1,3]{for fen in[SCREEN,REPLY2]{
++        let p=Position::from_fen(fen).unwrap();
++        let call=|old|{let mut s=Search::<false>::new(&p);s.config.tts_bytes=65536;s.set_threads(budget).unwrap();s.evaluator.set_owner_local_inventory(true).unwrap();s.evaluator.set_q_owner_local_inventory(true).unwrap();s.set_tt_prefetch(true);
++            let mut h=SearchHistory::new(&p);let(out,trace)=route(old,||with_forced_readiness(false,||s.run_iterations(p,&mut h,2,Limits{nodes:Some(50000)})));
++            assert_eq!(h.search_ply(),0);assert!(!s.q_retained_ancestry());assert!(!s.geometry_permission());(out.unwrap(),s,h,trace)};
++        let(a,sa,ha,ta)=call(false);let(b,sb,hb,tb)=call(true);
++        assert_eq!((&a.initial_candidates,a.score,&a.pv,a.work,a.stats,a.evaluations),(&b.initial_candidates,b.score,&b.pv,b.work,b.stats,b.evaluations));
++        assert_eq!(a.iterations.len(),b.iterations.len());for(x,y)in a.iterations.iter().zip(b.iterations.iter()){assert_eq!((x.depth,&x.candidates,x.score,&x.pv,x.work),(y.depth,&y.candidates,y.score,&y.pv,y.work));}
++        equal_search(&sa,&sb);assert_eq!(ha.search_path(),hb.search_path());
++        let project=|v:&Vec<Event>|v.iter().map(|e|(e.phase,e.ply,e.movement,e.reused,e.position,if e.phase==2{e.retained}else{None},e.replies)).collect::<Vec<_>>();assert_eq!(project(&ta),project(&tb));
++        discarded|=ta.windows(3).any(|w|w[0].phase==0&&w[0].deferred&&w[1].phase==4&&w[1].replies==Some(2)&&w[2].phase==1&&w.iter().all(|e|e.ply==w[0].ply&&e.movement==w[0].movement));
++        admitted|=ta.iter().any(|e|e.phase==2&&e.deferred);
++        if !enabled(){assert!(ta.iter().all(|e|!e.deferred));}
++    }}
++    if enabled(){assert!(discarded&&admitted,"actual owned-root inventories must witness deferred discard and admission");}
++}
++
++#[test]
++fn q_screen_retained_specials_and_shared_delta_match_independent_rescan(){
++    for(fen,token)in[(CHECKED,"a4e8"),(PROMOTION,"a7b8q"),(EP,"e5d6")]{
++        let a=run::<false>(fen,&[token],false,true,false,1,None,false);let b=run::<false>(fen,&[token],true,true,false,1,None,false);equal(&a,&b);assert!(a.value.is_ok());
++        let events=target(&a,token);assert_eq!(events.len(),1);assert!(events[0].phase==2&&!events[0].deferred&&!events[0].reused);
++    }
++    for fen in[SCREEN,PROMOTION,EP,"r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"]{
++        let p=Position::from_fen(fen).unwrap();let mut root=RootContext::neutral(&p);
++        for c in 0..2{for k in 0..5{for q in 0..64{root.squares[c][k][q]=if(c+k+q)%2==0{i16::MIN}else{i16::MAX};}}}
++        let mut node=Node::root(p,&root);node.retained.age=255;node.retained.positional=123;node.retained.pawn_progress=-17;
++        let mut list=MoveList::new();movegen::generate_legal(&p,&mut list);
++        for &mv in list.as_slice(){let child=node.child(&root,mv);let screened=ScreenedChild::Position(p.played_unchecked(mv)).into_node(&node,&root,mv);
++            assert_eq!(child,screened);assert_eq!(child.retained.nonking_squares,root.nonking_square_balance(&child.position));assert_eq!(child.retained.age,0);
++            assert_eq!((child.retained.positional,child.retained.pawn_progress),(123,-17));assert!(child.retained.nonking_squares.abs()<1212416);
++        }
++        assert_eq!(node.null_child().retained.nonking_squares,node.retained.nonking_squares);
++    }
++}
++
++#[test]
++fn q_screen_retained_public_observed_diagnostic_and_hostile_seed_fall_back(){
++    for observed in[false,true]{
++        let a=run::<false>(SCREEN,&[],false,false,observed,1,None,true);let b=run::<false>(SCREEN,&[],true,false,observed,1,None,true);equal(&a,&b);
++        assert!(a.value.is_ok());assert!(a.trace.iter().any(|e|e.phase==0));assert!(a.trace.iter().all(|e|!e.deferred));
++        if observed{assert!(!a.events.0.is_empty());}
++    }
++    let a=run::<true>(SCREEN,&["g6g7"],false,true,false,1,None,false);let b=run::<true>(SCREEN,&["g6g7"],true,true,false,1,None,false);equal(&a,&b);assert!(a.trace.iter().all(|e|!e.deferred));
++    // A deliberately hostile public value has no native nonking ancestry.
++    // Keep Node::child's original debug overflow before Position application.
++    #[cfg(debug_assertions)]{
++        let p=Position::from_fen(REPLY2).unwrap();let mut root=RootContext::neutral(&p);let from=Square::parse("b2").unwrap();let to=Square::parse("b8").unwrap();
++        root.squares[0][PieceKind::Rook.index()][from.0 as usize]=1;root.squares[0][PieceKind::Rook.index()][to.0 as usize]=0;
++        let mut n=Node::root(p,&root);n.retained.nonking_squares=i32::MIN;let mv=Move::new(from,to,MoveKind::Ordinary);
++        assert!(std::panic::catch_unwind(||n.child(&root,mv)).is_err());
++    }
++}
++
++#[test]
++fn q_screen_retained_actual_stops_restore_history_and_observer_events(){
++    for observed in[false,true]{for(fen,token)in[(SCREEN,"g6g7"),(PROMOTION,"a7b8q"),(CHECKED,"a4e8")]{
++        let a=run::<false>(fen,&[token],false,true,observed,1,Some(1),false);let b=run::<false>(fen,&[token],true,true,observed,1,Some(1),false);equal(&a,&b);
++        assert_eq!(a.value,Err(Stopped::NodeLimit(1)));assert_eq!(a.history.search_ply(),1);
++    }}
++}
++
++#[test]
++fn q_screen_retained_activation_host_error_panic_and_map_clear_permit(){
++    use crate::host::{Host,NoHost};
++    struct Failing{panic:bool,calls:usize}
++    impl Host for Failing{fn started(&mut self,_:u32)->std::io::Result<()>{self.calls+=1;if self.panic{panic!("intentional host unwind");}Err(std::io::ErrorKind::Other.into())}}
++    let p=Position::from_fen(SCREEN).unwrap();
++    for panic in[false,true]{let mut s=Search::<false>::new(&p);s.config.tts_bytes=65536;s.set_threads(3).unwrap();let(mut s,_)=s.map_host(Failing{panic,calls:0});let mut h=SearchHistory::new(&p);
++        let controls=crate::timed::Controls{average_cs:0,maximum_cs:1,origin:0,seed:0,randomness:0,maximum_entered_iterations:1};
++        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||s.run_work_timed(p,&mut h,controls,Limits::default())));
++        if panic{assert!(result.is_err());}else{assert!(matches!(result,Ok(Err(crate::ordinary::Error::Host(_)))));}
++        assert_eq!(s.host.calls,1);assert!(!s.q_retained_ancestry());assert!(!s.geometry_permission());if !panic{assert!(s.timing.is_none());}assert_eq!(h.search_ply(),0);
++        let(s,host)=s.map_host(NoHost);assert_eq!(host.calls,1);assert!(!s.q_retained_ancestry());
++    }
++    let mut s=Search::<false>::new(&p);s.bind_geometry_permission(&p);let(root,_)=s.prepare_root_with_influence(p);s.bind_q_retained_ancestry(&root);
++    assert_eq!(s.q_retained_ancestry(),enabled());let(mut s,_)=s.map_host(NoHost);assert!(!s.q_retained_ancestry());
++    s.bind_geometry_permission(&p);let(root,_)=s.prepare_root_with_influence(p);s.bind_q_retained_ancestry(&root);
++    let _escaped=s.prepare_root(p);assert!(!s.q_retained_ancestry());assert!(!s.geometry_permission());
++    let mate=Position::from_fen("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1").unwrap();let mut h=SearchHistory::new(&mate);
++    assert!(matches!(s.run_iterations(mate,&mut h,1,Limits::default()),Err(crate::ordinary::Error::NoLegalRoots)));
++    assert!(!s.q_retained_ancestry());assert!(!s.geometry_permission());assert_eq!(h.search_ply(),0);
++    #[cfg(feature="branch-transactions")]{let clone=s.research_clone();assert!(!clone.q_retained_ancestry());}
++    #[cfg(not(feature="branch-transactions"))]
++    { fn send_sync<T:Send+Sync>(){}send_sync::<Search<false>>(); }
++}

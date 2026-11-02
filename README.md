@@ -1,13 +1,31 @@
 # Rook2
 
-**Research is tabled and paused (2026-10-29).** Start with the
-[successor handoff](docs/research/multicore-handoff.md) for the complete experiment
-index, exact retained artifacts and restart obligations. No new research or
-execution is selected; accepted main/release remains unchanged.
+**Multicore research resumed on 2026-11-01.** Imp2 owns the work, with
+imp2-lead as a selective architectural adviser. The
+[successor handoff](docs/research/multicore-handoff.md) records prior experiments,
+exact retained artifacts and restart obligations. Accepted main/release remains
+separate from this research branch.
 
-**This worktree is the deterministic multicore research branch.** The latest
-[isolated three-thread candidate](experiments/multicore-feasibility/single-owner-own-pgo/report.md)
-completed the descriptive 54-case survey in58.692s, versus58.935s for the prior
+**This worktree is the deterministic multicore research branch.** The provisional
+fastest isolated three-thread image is `9287c579`, own profile `84c8606e`, with
+`--tt-prefetch` and both inventory hooks. Its
+[own-PGO 54-case comparison](experiments/multicore-feasibility/q-checker-handoff-own-pgo/report.md)
+totaled **57.475545s** versus **57.731043s** for the previous `2bf44cd3` image
+in the same run: **0.443% lower**, with 31 of 54 cases faster. This is one
+observation per case, and case07 supplies about 46% of the aggregate difference.
+The change reuses checking-piece identities at an existing Q reply-generation
+boundary. Its 60 focused checks and full54 replay checks passed; its own broader
+behavioral qualification is still open. It is a research option, not a release.
+
+The preserved `2bf44cd3` image averaged 58.136s versus 58.459s for c242 in
+two earlier [matched 54-case rounds](experiments/multicore-feasibility/tt-prefetch-repeat/report.md).
+That image passed its own local regular12 pre-gate and focused session checks;
+its same-source generic companion passed the mandatory diagnostic subset in
+default-one-thread mode. Those passes belong to their recorded artifacts and
+configurations and do not transfer to `9287c579`.
+
+The preceding [c242 candidate](experiments/multicore-feasibility/single-owner-own-pgo/report.md)
+completed its earlier descriptive 54-case survey in58.692s, versus58.935s for the prior
 three-thread candidate and69.641s for accepted serial:0.41% and15.72% lower,
 respectively. It uses2.526x serial CPU; its one-thread mode was1.29% slower than
 serial in the same window. The coordinator prepares ordinary and eligible
@@ -20,12 +38,12 @@ the previous a4ec image and all predecessors remain preserved.
 These are single observations, not confidence intervals. Broader exact-image
 behavioral qualification and adoption remain open.
 
-The three-thread source/image are retained with that experiment; canonical branch
+The isolated three-thread sources/images remain with their experiments; canonical branch
 source still preserves the [two-thread checkpoint](docs/research/deterministic-multicore-outcome.md)
 and its selected local behavioral evidence. Accepted serial release bytes below
 are unchanged. Historical KingWCR timings are not a matched comparison.
 
-The paused research is governed by the [multicore mission](docs/deterministic-multicore-mission.md).
+This research is governed by the [multicore mission](docs/deterministic-multicore-mission.md).
 On 2026-10-26 the owner restored an open architectural agenda: seek useful scaling
 across increasing thread counts, with branch queues as one hypothesis rather than
 the primary approach. The two-thread outcome is a preserved checkpoint, not closure
@@ -33,7 +51,7 @@ of the investigation. See [current research status](STATUS.md).
 
 An independent Rust implementation of the released KingRE ordinary-play specification. The [mission](../imp-perf-mission.md) and [KingRE v2.5.0 contracts](../king-spec/README.md) guide behavior and qualification.
 
-**Current local candidate: the first-main corrected build.** The tested first-main cutoff correction and test additions are adopted with the existing exact own-PGO ordinary image `5cf01208…` and separate diagnostic `68a1c304…`. Retained62 remains the initial comparison control. Position owns coherent attack planes; search retains copied-child state, retained evaluation and ordinary/tactical recursion. No additional architectural optimization is selected.
+**Preserved serial candidate: the first-main corrected build.** The tested first-main cutoff correction and test additions are adopted with the existing exact own-PGO ordinary image `5cf01208…` and separate diagnostic `68a1c304…`. Retained62 remains the initial comparison control. Position owns coherent attack planes; search retains copied-child state, retained evaluation and ordinary/tactical recursion.
 
 The paired full54 comparison recorded **68.569086 whole-native CPU s corrected** and **68.446861 s retained62**, summed per-case medians: descriptive **+0.178569%**. The corrected image also passes all mandatory checks and one fresh behavioral12/632 plus continuity, seed and interruption lane. That game pass supplies no full12 timing result. The later audited external packet reports the original main image passed the 3,288-game recorded-oracle comparison within its stated limits. Final specification-owner and performance qualification remain separate; see the release manifest for artifact-specific evidence.
 

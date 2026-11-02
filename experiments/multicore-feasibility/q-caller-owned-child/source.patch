@@ -1,0 +1,340 @@
+--- a/src/quiescence.rs
++++ b/src/quiescence.rs
+@@ -466,7 +466,11 @@
+                             continue;
+                         }
+                         if !double_check && !recapture {
+-                            let child = node.child(&self.evaluator.root, movement);
++                            // Keep the screened child in its final local payload.
++                            let child = prepared_child.insert(node.child(&self.evaluator.root, movement));
++                            #[cfg(test)]
++                            q_child_storage_tests::record(entry.ply, movement, false, false,
++                                node, child, &self.evaluator.root);
+                             history.push(&child.position, Some(movement));
+                             let repeats = history.repetition_count(true) > 0;
+                             if !repeats {
+@@ -484,7 +488,6 @@
+                                 complete_replies = true;
+                             }
+                             history.pop();
+-                            prepared_child = Some(child);
+                         }
+                     }
+                     let moving = position.board[movement.from().0 as usize];
+@@ -500,8 +503,26 @@
+                         continue;
+                     }
+                 }
+-                let mut child =
+-                    prepared_child.unwrap_or_else(|| node.child(&self.evaluator.root, movement));
++                #[cfg(test)]
++                let reused = prepared_child.is_some();
++                // The original second construction point remains lazy. Recurse
++                // through the same Option payload instead of extracting a Node.
++                #[cfg(not(test))]
++                let child = prepared_child.get_or_insert_with(|| node.child(&self.evaluator.root, movement));
++                // Cold semantic control retains the old owned-local route.
++                // Neither this choice nor its witness exists in a normal build.
++                #[cfg(test)]
++                let mut legacy_child;
++                #[cfg(test)]
++                let child = if q_child_storage_tests::legacy() {
++                    legacy_child = prepared_child.take().unwrap_or_else(|| node.child(&self.evaluator.root, movement));
++                    &mut legacy_child
++                } else {
++                    prepared_child.get_or_insert_with(|| node.child(&self.evaluator.root, movement))
++                };
++                #[cfg(test)]
++                q_child_storage_tests::record(entry.ply, movement, true, reused,
++                    node, child, &self.evaluator.root);
+                 let capture_exception = policy::capture_exception(&position, &movement);
+                 history.push(&child.position, Some(movement));
+                 if DIAGNOSTICS {
+@@ -517,10 +538,10 @@
+                 };
+                 let returned = if O::ENABLED {
+                     let parent = O::parent(&node.retained);
+-                    self.visit_q_impl(&mut child, history, child_entry, child_checked,
++                    self.visit_q_impl(child, history, child_entry, child_checked,
+                         complete_replies, parent, observer)
+                 } else {
+-                    self.visit_q(&mut child, history, child_entry, child_checked, complete_replies)
++                    self.visit_q(child, history, child_entry, child_checked, complete_replies)
+                 };
+                 history.pop();
+                 let score = -returned?;
+@@ -960,3 +981,7 @@
+     }
+ 
+ }
++
++#[cfg(test)]
++#[path = "quiescence/q_child_storage_tests.rs"]
++mod q_child_storage_tests;
+--- /dev/null
++++ b/src/quiescence/q_child_storage_tests.rs
+@@ -0,0 +1,264 @@
++//! Actual Q-owner controls; all route choices and witnesses are test-only.
++use super::*;
++use crate::colors_worker::with_forced_readiness;
++use crate::evaluation::RootContext;
++use crate::types::{MoveKind, PieceKind, Square};
++use std::cell::{Cell, RefCell};
++
++#[derive(Clone, Debug)]
++struct Construction {
++    movement: Move,
++    recursion: bool,
++    reused: bool,
++    address: usize,
++    child: Node,
++}
++
++thread_local! {
++    static LEGACY: Cell<bool> = const { Cell::new(false) };
++    static TRACE: RefCell<Option<Vec<Construction>>> = const { RefCell::new(None) };
++}
++
++pub(super) fn legacy() -> bool { LEGACY.with(Cell::get) }
++
++pub(super) fn record(ply: usize, movement: Move, recursion: bool, reused: bool,
++    parent: &Node, child: &Node, root: &RootContext)
++{
++    if ply != 1 { return; }
++    TRACE.with(|cell| {
++        if let Some(trace) = cell.borrow_mut().as_mut() {
++            // Reusing the screened payload must not apply the move a second time
++            // or inherit retained state from any preceding searched sibling.
++            assert_eq!(*child, parent.child(root, movement));
++            trace.push(Construction { movement, recursion, reused,
++                address: child as *const Node as usize, child: *child });
++        }
++    });
++}
++
++fn route<R>(old: bool, f: impl FnOnce() -> R) -> (R, Vec<Construction>) {
++    struct Clear;
++    impl Drop for Clear {
++        fn drop(&mut self) {
++            LEGACY.with(|value| value.set(false));
++            TRACE.with(|value| { value.borrow_mut().take(); });
++        }
++    }
++    assert!(!legacy());
++    LEGACY.with(|value| value.set(old));
++    TRACE.with(|value| { assert!(value.borrow().is_none()); *value.borrow_mut() = Some(Vec::new()); });
++    let _clear = Clear;
++    let result = f();
++    let trace = TRACE.with(|value| value.borrow_mut().take().unwrap());
++    (result, trace)
++}
++
++#[derive(Default, Debug, PartialEq, Eq)]
++struct Events(Vec<String>);
++impl Observer for Events {
++    const ENABLED: bool = true;
++    type Parent = Retained;
++    type Frame = usize;
++    fn parent(retained: &Retained) -> Retained { *retained }
++    fn enter(&mut self, position: &Position, entry: Entry, previous: Option<Move>,
++        parent: Retained, arrival: Retained, checked: bool, work: Work) -> usize
++    {
++        let index = self.0.len();
++        self.0.push(format!("enter {position:?} {entry:?} {previous:?} {parent:?} {arrival:?} {checked:?} {work:?}"));
++        index
++    }
++    fn stage(&mut self, stage: EvaluationStage) { self.0.push(format!("stage {stage:?}")); }
++    fn ordered(&mut self) { self.0.push("ordered".into()); }
++    fn leave(&mut self, frame: usize, retained: Retained, score: i32, pv: &[Move], work: Work) {
++        self.0.push(format!("leave {frame} {retained:?} {score} {pv:?} {work:?}"));
++    }
++}
++
++struct Run {
++    search: Quiescence<true>,
++    node: Node,
++    history: SearchHistory,
++    value: Result<i32, Stopped>,
++    constructions: Vec<Construction>,
++    events: Events,
++}
++
++const SCREEN: &str = "7k/7p/5KQ1/8/8/8/8/8 w - - 0 1";
++const CHECKED: &str = "4r2k/8/8/8/Q7/8/8/4K3 w - - 0 1";
++const PROMOTION: &str = "1r5k/P7/8/8/8/8/8/7K w - - 0 1";
++const EP: &str = "7k/8/8/3pP3/8/8/8/K7 w - d6 0 1";
++const RIGHTS: &str = "r3k3/8/8/8/8/8/8/R3K3 w q - 0 1";
++
++fn run(fen: &str, tokens: &[&str], old: bool, observed: bool, budget: usize,
++    limit: Option<u64>) -> Run
++{
++    let position = Position::from_fen(fen).unwrap();
++    position.validate().unwrap();
++    let previous = position.null_child();
++    let mut search = Quiescence::<true>::new(&position);
++    search.set_threads(budget).unwrap();
++    search.evaluator.set_owner_local_inventory(true).unwrap();
++    search.evaluator.set_q_owner_local_inventory(true).unwrap();
++    search.bind_geometry_permission(&position);
++    let (mut node, _) = search.prepare_root_with_influence(position);
++    node.retained.positional = 123;
++    node.retained.pawn_progress = -17;
++    node.retained.age = 7;
++    let mut history = SearchHistory::new(&previous);
++    history.push(&position, None);
++    let before = (history.search_ply(), history.pre_root_len(), history.search_path().to_vec(),
++        history.repetition_count(false), history.repetition_count(true), history.short_reversal());
++    let mut legal = MoveList::new();
++    movegen::generate_legal(&position, &mut legal);
++    for &token in tokens {
++        search.candidates[1].push(*legal.as_slice().iter().find(|m| m.to_string() == token)
++            .expect("controlled row uses an actual legal move"));
++    }
++    // A controlled supplied row isolates the chosen legal moves through the
++    // existing replies_available path. It may be a subset: this is not a claim
++    // of a production complete-reply admission or normal producer inventory.
++    let entry = Entry { ply: 1, target: 1, iteration_depth: 1, lower: -10000,
++        upper: 10000, analysis: 0, capture_exception: false };
++    let checked = movegen::in_check(&position, position.side);
++    let parent = node.retained;
++    let mut events = Events::default();
++    search.begin_owned_sequence(Limits { nodes: limit });
++    let (value, constructions) = route(old, || with_forced_readiness(false, || {
++        if observed {
++            search.test_visit_q_observed_activated(&mut node, &mut history, entry,
++                Some(checked), true, parent, &mut events)
++        } else {
++            search.test_visit_q_activated(&mut node, &mut history, entry, Some(checked), true)
++        }
++    }));
++    assert_eq!(node.position, position);
++    assert_eq!((history.search_ply(), history.pre_root_len(), history.search_path().to_vec(),
++        history.repetition_count(false), history.repetition_count(true), history.short_reversal()), before);
++    Run { search, node, history, value, constructions, events }
++}
++
++fn equal(a: &Run, b: &Run) {
++    assert_eq!(a.value, b.value);
++    assert_eq!(a.node, b.node);
++    assert_eq!(a.search.work(), b.search.work());
++    assert_eq!(a.search.stats, b.search.stats);
++    assert_eq!(a.search.evaluator.stats, b.search.evaluator.stats);
++    assert_eq!(a.search.learning.history, b.search.learning.history);
++    assert_eq!(a.search.learning.killers, b.search.learning.killers);
++    assert_eq!(a.search.learning.total, b.search.learning.total);
++    assert_eq!(a.search.pv, b.search.pv);
++    assert_eq!(a.search.pv_len, b.search.pv_len);
++    assert_eq!(a.search.extension_flags, b.search.extension_flags);
++    assert_eq!(a.history.search_path(), b.history.search_path());
++    assert_eq!(a.history.search_ply(), b.history.search_ply());
++    assert_eq!(a.events, b.events);
++    for (left, right) in a.search.candidates.iter().zip(b.search.candidates.iter()) {
++        assert_eq!(left.as_slice(), right.as_slice());
++    }
++    let values = |run: &Run| run.constructions.iter()
++        .map(|v| (v.movement, v.recursion, v.reused, v.child)).collect::<Vec<_>>();
++    assert_eq!(values(a), values(b));
++    #[cfg(feature = "branch-transactions")]
++    assert_eq!(a.history, b.history);
++}
++
++#[test]
++fn q_child_storage_screened_child_is_reused_without_reapplication() {
++    let current = run(SCREEN, &["g6g7"], false, false, 1, None);
++    let legacy = run(SCREEN, &["g6g7"], true, false, 1, None);
++    equal(&current, &legacy);
++    assert!(current.value.is_ok());
++    assert_eq!(current.constructions.len(), 2);
++    let (screened, entered) = (&current.constructions[0], &current.constructions[1]);
++    assert!(!screened.recursion && entered.recursion && entered.reused);
++    assert_eq!(screened.address, entered.address);
++    assert_eq!(current.search.stats.reply_probes, 1);
++    assert!(current.search.stats.reused_reply_lists > 0);
++}
++
++#[test]
++fn q_child_storage_checked_and_special_direct_children_match_native() {
++    for (fen, token) in [(CHECKED, "a4e8"), (PROMOTION, "a7b8q"), (EP, "e5d6")] {
++        let current = run(fen, &[token], false, false, 1, None);
++        let legacy = run(fen, &[token], true, false, 1, None);
++        equal(&current, &legacy);
++        assert!(current.value.is_ok());
++        assert_eq!(current.constructions.len(), 1);
++        let entered = &current.constructions[0];
++        assert!(entered.recursion && !entered.reused);
++        assert_eq!(entered.child.position.ep, crate::position::NO_SQUARE);
++        if fen == PROMOTION {
++            assert_eq!(entered.movement.kind(), MoveKind::Promotion(PieceKind::Queen));
++            assert_eq!(entered.child.position.board[57].kind(), PieceKind::Queen);
++        } else if fen == EP {
++            assert_eq!(entered.movement.kind(), MoveKind::EnPassant);
++            assert!(entered.child.position.board[Square::parse("d5").unwrap().0 as usize].is_empty());
++        }
++    }
++    let current = run(RIGHTS, &["a1a8"], false, false, 1, None);
++    let legacy = run(RIGHTS, &["a1a8"], true, false, 1, None);
++    equal(&current, &legacy);
++    assert!(!current.constructions.is_empty());
++    assert!(current.constructions.iter().all(|v| v.child.position.rights == 0));
++}
++
++#[test]
++fn q_child_storage_rejected_candidates_keep_original_construction_boundaries() {
++    // Quiet non-check fails initial eligibility before either construction seam.
++    let current = run(SCREEN, &["g6f5"], false, false, 1, None);
++    let legacy = run(SCREEN, &["g6f5"], true, false, 1, None);
++    equal(&current, &legacy);
++    assert!(current.constructions.is_empty());
++    // Checking rook move has at least two legal replies: construct for the
++    // original probe, then discard without recursive entry or a second child.
++    let fen = "7k/8/8/8/8/8/1R6/K7 w - - 0 1";
++    let current = run(fen, &["b2b8"], false, false, 1, None);
++    let legacy = run(fen, &["b2b8"], true, false, 1, None);
++    equal(&current, &legacy);
++    assert_eq!(current.constructions.len(), 1);
++    assert!(!current.constructions[0].recursion);
++    assert_eq!(current.search.stats.children, 0);
++    assert_eq!(current.search.candidates[2].len, 2);
++}
++
++#[test]
++fn q_child_storage_stops_restore_history_and_owner_state() {
++    for (fen, token) in [(SCREEN, "g6g7"), (PROMOTION, "a7b8q"), (CHECKED, "a4e8")] {
++        for observed in [false, true] {
++            let current = run(fen, &[token], false, observed, 1, Some(1));
++            let legacy = run(fen, &[token], true, observed, 1, Some(1));
++            equal(&current, &legacy);
++            assert_eq!(current.value, Err(Stopped::NodeLimit(1)));
++            assert_eq!(current.history.search_ply(), 1);
++        }
++    }
++}
++
++#[test]
++fn q_child_storage_observed_events_work_and_retained_are_exact() {
++    for (fen, tokens) in [(SCREEN, &["g6g7"][..]), (CHECKED, &["a4e8"][..]),
++        (PROMOTION, &["a7a8q", "a7b8q"][..]), (EP, &["e5d6"][..])]
++    {
++        let current = run(fen, tokens, false, true, 1, None);
++        let legacy = run(fen, tokens, true, true, 1, None);
++        equal(&current, &legacy);
++        assert!(current.value.is_ok());
++        assert!(current.events.0.iter().any(|event| event.starts_with("enter ")));
++        assert!(current.events.0.iter().any(|event| event.starts_with("leave ")));
++    }
++}
++
++#[test]
++fn q_child_storage_unobserved_actual_owner_matches_legacy_across_budgets() {
++    for budget in [1, 3] {
++        for (fen, tokens) in [(SCREEN, &["g6g7"][..]), (CHECKED, &["a4e8"][..]),
++            (PROMOTION, &["a7a8q", "a7b8q"][..]), (EP, &["e5d6"][..])]
++        {
++            let current = run(fen, tokens, false, false, budget, None);
++            let legacy = run(fen, tokens, true, false, budget, None);
++            equal(&current, &legacy);
++            assert!(current.value.is_ok());
++            assert_eq!(current.search.configured_threads(), budget);
++        }
++    }
++}

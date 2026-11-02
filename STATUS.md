@@ -1,8 +1,9 @@
-# Research status — paused, 2026-10-29
+# Research status — active, 2026-11-02
 
-Toby has tabled deterministic multicore research. **No implementation, build,
-measurement, qualification or delivery is currently selected.** The goal and team
-remain on hold until explicit new Toby direction. Cleanup does not resume research.
+Toby resumed deterministic multicore research and assigned ownership to Imp2;
+imp2-lead is an independent adviser consulted selectively. The historical handoff
+records the prior pause and is the starting point for current work. New experiments
+must have fresh source, measurement and evidence identities.
 
 Start with the [complete successor handoff](docs/research/multicore-handoff.md).
 It records the winning artifacts, every multicore experiment, architectural
@@ -10,16 +11,117 @@ lessons, unresolved obligations and the exact point at which work stopped.
 
 | Current fact | Evidence |
 |---|---|
-| Best retained research image | `c242f0e4`, own profile `1a81bdac`, isolated source69 |
-| Full54 search wall | **58.692377s** versus accepted serial **69.640657s** in the same window |
-| Tradeoffs |15.72% lower elapsed time;2.526x whole CPU; candidate mode1 costs1.29% versus serial |
-| Fidelity scope | Focused checks and exact replays; latest three-thread image is not broadly qualified/adopted |
+| Provisional fastest research image | `9287c579`, own profile `84c8606e`, isolated source71, with `--tt-prefetch` and both inventory hooks |
+| Latest matched full54 | **57.475545s** versus **57.731043s** for previous `2bf44cd3`, 0.443% lower; one observation per case, 31/54 faster |
+| Retained comparisons | Prefetch `2bf44cd3`/profile `cd2261a8` and c242/profile `1a81bdac` remain preserved with their own local pre-gate evidence |
+| Fidelity scope | New checker image: 60 focused checks and full54 replay checks. Earlier images passed their own local regular12/session checks; the prefetch generic companion passed mandatory fixtures in default-one-thread mode. New-image broader qualification remains open. |
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
-| Last completed experiment | [Full frontier cohort](experiments/multicore-feasibility/frontier-cohort/report.md), parked |
-| Last source recommendation | [Coordinator attribution before redesign](docs/research/retained-owner-critical-path.md), no experiment selected |
+| Latest completed lane | [Checker own-PGO/full54](experiments/multicore-feasibility/q-checker-handoff-own-pgo/report.md): all 324 training and 540 comparison lives passed the saved-data audit |
+| Next direction | Test the modest full54 result's repeatability and investigate useful work beyond three threads; a Q reply-lookahead count is prepared source-only, with no worker built |
 
-The winning [report](experiments/multicore-feasibility/single-owner-own-pgo/report.md)
+The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
+failed its1ms delivery check on synthetic work; no Rook search ran. Research is
+continuing with a separately identified source-instrumented attribution approach.
+
+That [owner-side diagnostic](experiments/multicore-feasibility/owner-phases/report.md)
+completed one original profile-35 replay in each mode with matching logical
+work and output. It identifies map building, child construction and ordinary
+ordering as substantial candidate work pools in the instrumented generic image;
+the result is not a c242 time breakdown or a qualified speedup.
+
+The [early ordinary-order trial](experiments/multicore-feasibility/owner-early-order/report.md)
+is parked: it gained 0.346% against its same-image off mode but was 0.550%
+slower than the retained generic build across three case medians. The saved
+search replays and separate idle follow-up were audited; the original collector's
+idle-start failure remains explicit. That trial did not replace c242.
+
+The standalone [priority-batch kernel](experiments/multicore-feasibility/priority-batch-probe/report.md)
+was slower with its helper split than with native serial ordering, while using
+roughly twice the CPU. Its repeated warm roots and synthetic learning limit the
+result; the tested split is parked without Search integration.
+
+The exact c242 image also passed a [short three-thread behavioral lane](experiments/multicore-feasibility/c242-behavior-smoke/report.md):
+35 continuity, seed-persistence and interruption searches plus seed-command
+controls. Its [local 12-game pre-gate](experiments/multicore-feasibility/c242-regular12/report.md)
+also passed all 632 searches; broader qualification remains outstanding.
+
+The isolated [TT-prefetch screen](experiments/multicore-feasibility/tt-prefetch/report.md)
+passed 14 focused checks and 72 original replay lives. In three generic cases,
+the enabled three-thread mode was 0.749% lower than its disabled sibling by
+summed case medians; two case ranges overlap. The original inline-only lowering
+check failed before timing; a separately recorded continuation verified the
+actual outlined call and ran the unstarted lives. A subsequent
+[own-PGO/full54 comparison](experiments/multicore-feasibility/tt-prefetch-own-pgo/report.md)
+measured the enabled three-thread build at 58.170128s versus 58.374559s for
+c242 in the same run, with 45 of 54 cases faster. This is one observation per
+case and a 0.350% difference. Two additional matched full54 rounds measured
+0.671% and 0.435% lower search wall than c242, with 35 of 54 cases faster in
+both rounds. This makes the option the provisional research performance leader;
+c242 and its qualification evidence remain preserved. The original final-audit
+formatting failure and the later passing saved-data audit are both preserved.
+
+The exact prefetch image subsequently passed its own continuity, seed,
+persistence and interrupted-session checks, followed by the local regular12
+pre-gate: 632 searches and 5,801 posts. The original combine accepted the
+same-image continuity report. A [same-source diagnostic companion](experiments/multicore-feasibility/tt-prefetch-mandatory/report.md)
+also passed 7,673 mandatory cases in its default-one-thread configuration;
+that is distinct from option-on three-thread component coverage. Broader
+qualification and the external full game gate remain open.
+
+A [same-frame child-map diagnostic](experiments/multicore-feasibility/main-child-map-lead-fixture-repair/report.md)
+passed its focused controls and two-case replays after a test-only fixture
+repair. It suggests potential overlap before a child's map demand, but the
+measured indicators exclude the communication and worker costs. The subsequent
+[four-thread worker](experiments/multicore-feasibility/actual-child-map-worker/report.md)
+passed its finite checks but was 7.586% slower than the same image at three
+threads, with approximately 43% more whole-native CPU across the three case
+medians. This specific worker/transport policy is parked; the result does not
+rule out other ways to parallelize map construction.
+
+The ordinary-only [six-chain merge](experiments/multicore-feasibility/ordinary-six-merge/report.md)
+preserved the required ordering in its focused checks but was 2.776% slower at
+three threads and 1.134% slower at one thread across three case medians. This
+specific generic implementation is parked; the prefetch image remains the
+provisional research leader.
+
+The [depth3 packet census](experiments/multicore-feasibility/depth3-packet-census/report.md)
+counted actual direct-child demand without preparing speculative work. Of three
+selected siblings per admitted parent, 61.4% on case35 and 74.3% on case43
+were never reached. A proxy based on earlier kernel costs is small and does not
+establish speed or readiness. The fixed packet policy is parked without building
+a worker; this does not rule out other preparation policies.
+
+The [Q child-storage prototype](experiments/multicore-feasibility/q-caller-owned-child/backend-report.md)
+passed its focused controls, but the compiler moved a 176-byte copy before the
+reply screen and added one on direct construction. It is parked without timing;
+the smaller generated frame does not establish a speedup. Both setup failures
+and the saved-log repair are preserved.
+
+Two later Q changes have passed focused checks and compiler inspection: one
+[defers retained-state arithmetic](experiments/multicore-feasibility/q-screen-retained-deferral/backend-report.md)
+until a screened child is actually needed; the other
+[reuses checking-piece identities](experiments/multicore-feasibility/q-checker-handoff/focused-backend-report.md)
+already computed for that child. In a [shared-baseline generic screen](experiments/multicore-feasibility/q-screen-retained-deferral/screen-report.md),
+the three-thread median sums improved 0.525% and 0.579%, respectively. Checker
+reuse also improved the one-thread sum by 0.879%. The changes remain in separate
+binaries. The subsequent [checker own-PGO/full54 comparison](experiments/multicore-feasibility/q-checker-handoff-own-pgo/report.md)
+completed all 864 training/comparison lives and both profile merges. New3 measured
+57.475545s versus 57.731043s for previous3, 0.443% lower with 31/54 cases faster;
+case07 contributes 117.505ms of the 255.498ms difference. Matched new1 without
+prefetch is 0.149% lower and new2 with prefetch is 0.082% lower. These are single
+observations, not repeatability or significance evidence. The new image is the
+provisional measured leader; the better-qualified previous image stays preserved.
+Against accepted serial in this window, new3 reduces search elapsed time 15.566%
+while using 2.530 times whole-native CPU. No qualification, main adoption or
+release follows from this result.
+
+The [unchecked-Q safety count](experiments/multicore-feasibility/q-early-safety-count/report.md)
+found 1,695 potentially avoidable probes against 265,279 additional safety
+queries in one instrumented search. That restricted shortcut is parked; the
+counts do not constitute a measured cost or speed result.
+
+The retained c242 [report](experiments/multicore-feasibility/single-owner-own-pgo/report.md)
 and [all54 rows](experiments/multicore-feasibility/single-owner-own-pgo/full54.csv)
 retain exact scope and uncertainty. Historical KingWCR Bee timings are not a
 matched comparison to these Vic results.
@@ -39,4 +141,4 @@ for this documentation/administrative cleanup.
 
 Subsequent [storage compaction](experiments/multicore-feasibility/research-closeout/storage.md)
 keeps source/reports in place and moves expanded Cargo build products into one
-verified archive with exact restoration instructions. Research remains paused.
+verified archive with exact restoration instructions. Research has since resumed.

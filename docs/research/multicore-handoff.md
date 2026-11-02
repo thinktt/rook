@@ -1,5 +1,9 @@
 # Deterministic multicore research handoff
 
+> 2026-11-01: Toby resumed research and assigned ownership to Imp2, with
+> imp2-lead as a selective adviser. The closeout below describes the earlier
+> paused state; see [current status](../../STATUS.md) for live direction.
+
 2026-10-29. Toby has tabled this experiment. Research is **paused, not complete**.
 This closeout authorizes documentation/worktree cleanup only. No new build,
 measurement, implementation, qualification, promotion or external delivery is
@@ -9,7 +13,9 @@ selected. Resume research only on explicit new Toby direction.
 
 1. Read this handoff, [mission](../deterministic-multicore-mission.md) and
    [AGENTS.md](../../AGENTS.md).
-2. Read the [winning exact-image report](../../experiments/multicore-feasibility/single-owner-own-pgo/report.md).
+2. Read the [current provisional leader's matched report](../../experiments/multicore-feasibility/q-checker-handoff-own-pgo/report.md),
+   the preserved [prefetch repeat](../../experiments/multicore-feasibility/tt-prefetch-repeat/report.md)
+   and the earlier [c242 exact-image report](../../experiments/multicore-feasibility/single-owner-own-pgo/report.md).
 3. Read the [lead's chronological synthesis](open-multicore-progress.md) and
    [last architectural recommendation](retained-owner-critical-path.md).
 4. Use the complete experiment index below, the
@@ -20,15 +26,16 @@ The research checkout is `/home/legolas/rook2-multicore`, branch
 `research/deterministic-multicore`. The accepted serial checkout is
 `/home/legolas/rook2`, main at `a3de19d04936190832ac22a36cae6089eb9f3c13` at closeout.
 Accepted Rook version1 and separately owned Imp3 release work are unchanged.
-The final research decision before cleanup is commit
-`d62c8feab7df450a4c4d3590bb2e3c90ab7e2eb7`; no implementation followed it.
+The final research decision before that cleanup was commit
+`d62c8feab7df450a4c4d3590bb2e3c90ab7e2eb7`. Later resumed work is indexed in
+[current status](../../STATUS.md) and the [performance catalog](../performance-experiments.md).
 
 **Do not assume `src/` is the fastest research engine.** Canonical research source
 preserves the practical two-thread checkpoint. The three-thread leader is an
 isolated, hash-bound source/image/profile, described below. A generic build from
 this checkout does not reproduce that leader. Research success is not adoption.
 
-## Retained best result and exact artifacts
+## Retained best result and exact artifacts at the 2026-10-29 closeout
 
 The same-window full54 comparison has one observation per case/configuration:
 
