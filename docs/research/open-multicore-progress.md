@@ -1,10 +1,20 @@
 # Open multicore research: current assessment
 
-Updated 2026-10-29, imp2-lead. Continuing under the
+Updated 2026-11-02, imp2. Continuing under the
 [mission](../deterministic-multicore-mission.md); this is a progress assessment,
 not research closure or release approval.
 
-The strongest research result now uses three threads. One coordinator preserves
+The latest four-thread option is exact450e0bc5/profileeedd051f: the demanded
+pawn/cache helper joins the two original color helpers. Its
+[exact-image repeat](../../experiments/multicore-feasibility/full-cache-peer-four-repeat/report.md)
+passes324 lives, with pooled1.593% lower search wall than preserved CCC3 and
+31.191% more whole-native CPU. Both mirrored passes improve;36/54 cases improve
+in both,11 lose in both and7 are mixed. This supports retaining a four-thread
+option, not universal scaling or qualification. Its same-image3 regresses0.578%
+against CCC3, so the earlier three-thread references remain preserved. Exact
+behavioral qualification is the next priority; main/release are unchanged.
+
+The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers
 compute independent color Activity/opposite-Shelter chains at actual FULL demand.
 One immutable input is shared until both readers retire; each owns its output.

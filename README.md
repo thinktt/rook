@@ -13,8 +13,12 @@ measured **56.227002s versus57.159565s** for preserved CCC at three threads:
 1.632% lower search wall,31.132% more whole-native CPU,38/54 cases faster.
 It is2.166% lower than its same-image three-thread mode (47/54 faster).
 The same-image one-thread mode was0.735% above accepted serial. These are single
-observations, with case43 still regressing. Exact-image repeat is selected;
-no qualification or adoption follows. All872 native lives passed; the original
+observations, with case43 still regressing. A subsequent
+[two-pass exact-image repeat](experiments/multicore-feasibility/full-cache-peer-four-repeat/report.md)
+confirmed aggregate gains of1.482% and1.703% versus preserved CCC3, pooled1.593%
+with31.191% more CPU. Of54 cases,36 improved in both passes,11 lost in both
+and7 were mixed. All324 repeat lives passed; this remains descriptive evidence,
+with behavioral qualification and adoption separate. All872 earlier native lives passed; the original
 saved-auditor CPU-mask failure remains recorded alongside the passing corrected
 read-only audit, with no native/merge repeat. The prior three-thread options below
 remain preserved and remain the reference for three-thread use.
