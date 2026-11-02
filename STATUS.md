@@ -19,7 +19,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Fourth-worker observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
-| Current investigation | All 702 lives and the [entry-borrow own-PGO/full54 audit](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/report.md) pass. Its [paired exact-image repeat](experiments/multicore-feasibility/q-entry-position-borrow-repeat/plan.md) is frozen; paired existing-hit Q cost observer remains source-only. |
+| Current investigation | All 702 lives and the [entry-borrow own-PGO/full54 audit](experiments/multicore-feasibility/q-entry-position-borrow-own-pgo/report.md) pass. Its [paired exact-image repeat](experiments/multicore-feasibility/q-entry-position-borrow-repeat/plan.md) is frozen; the [paired Q cost observer](experiments/multicore-feasibility/q-reply-lookahead-cost/plan.md) is source-ready but uncompiled. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is

@@ -1,0 +1,471 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -26,6 +26,8 @@
+ # Disabled in normal engine builds.
+ branch-transactions = []
+ child-preparation = []
++# Count-only one-target unchecked-Q lookahead discriminator.
++q-reply-lookahead-cost = []
+ 
+ [[bin]]
+ name = "rook2-branch-tx"
+--- a/src/bin/rook2.rs
++++ b/src/bin/rook2.rs
+@@ -104,6 +104,24 @@
+             }
+         }
+     }
++    #[cfg(feature = "q-reply-lookahead-cost")]
++    let reply_count_report = {
++        let enabled = match std::env::var("ROOK2_Q_REPLY_LOOKAHEAD_COST").as_deref() {
++            Err(std::env::VarError::NotPresent) | Ok("off") => false,
++            Ok("on") => true,
++            _ => return Err(Failure::Message("invalid Q reply cost option\n".into())),
++        };
++        let path = std::env::var_os("ROOK2_Q_REPLY_LOOKAHEAD_COST_REPORT");
++        if enabled && path.is_none() { return Err(Failure::Message("Q reply cost report required\n".into())); }
++        if let Some(path) = &path {
++            let path = std::path::Path::new(path);
++            if !path.is_absolute() || !path.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with("/home/legolas/rook2-experiments")) {
++                return Err(Failure::Message("Q reply cost report must be external absolute path\n".into()));
++            }
++        }
++        rook2::q_reply_lookahead_cost::init(enabled).map_err(Failure::Message)?;
++        path
++    };
+     // Disable development counters and root traces in the ordinary binary.
+     let mut session = Session::<false>::default();
+     session.set_tt_prefetch(tt_prefetch)
+@@ -171,6 +189,12 @@
+             writeln!(file,"{stats}")?;
+         } else {writeln!(errors,"CHILD_PREPARATION_STATS {stats}")?;}
+     }
++    #[cfg(feature = "q-reply-lookahead-cost")]
++    if let Some(path) = reply_count_report {
++        let report = session.finish_q_reply_lookahead_cost().map_err(Failure::Message)?;
++        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
++        writeln!(file, "{report}")?;
++    }
+     if let Some(path) = std::env::var_os("ROOK2_COLORS_REPORT") {
+         let report = session.finish_colors_report().map_err(Failure::Message)?;
+         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -57,3 +57,6 @@
+ pub(crate) mod child_preparation;
+ 
+ pub(crate) mod colors_worker;
++
++#[cfg(feature = "q-reply-lookahead-cost")]
++pub mod q_reply_lookahead_cost;
+--- a/src/q_reply_lookahead_cost.rs
++++ b/src/q_reply_lookahead_cost.rs
+@@ -0,0 +1,235 @@
++//! One target ROW INDEX per preceding Q-child interval, with sampled cost pairs.
++//! Existing-work timing only: no speculative Position, query, replies or worker.
++//! Raw sampled spans include clocks/layout/observer work; they are not readiness.
++use crate::{position::Position,quiescence::Work,types::{Move,MoveKind}};
++use std::{cell::{Cell,RefCell},fmt::Write,marker::PhantomData,rc::Rc};
++pub const STATE_CAP:usize=4096;
++pub const REPORT_CAP:usize=16384;
++pub const SAMPLE_STRIDE:u64=32;
++pub const NS_UPPER_EXCLUSIVE:[u64;7]=[64,128,256,512,1024,4096,16384];
++const NEXT:usize=0;const CUTOFF:usize=1;const NORMAL:usize=2;const PARTIAL:usize=3;const UNWIND:usize=4;
++thread_local!{static ON:Cell<bool>=const{Cell::new(false)};static OVERFLOW:Cell<bool>=const{Cell::new(false)};static STATE:RefCell<State>=RefCell::new(State::default());}
++fn on()->bool{ON.with(Cell::get)}
++fn add(to:&mut u64,n:u64){*to=to.checked_add(n).unwrap_or_else(||{OVERFLOW.with(|v|v.set(true));u64::MAX});}
++fn diff(a:Work,b:Work)->Work{let sub=|a:u64,b:u64|a.checked_sub(b).unwrap_or_else(||{OVERFLOW.with(|v|v.set(true));0});Work{charged_search_units:sub(a.charged_search_units,b.charged_search_units),charged_relation_queries:sub(a.charged_relation_queries,b.charged_relation_queries)}}
++fn bucket(n:u64)->usize{match n{0=>0,1=>1,2..=7=>2,8..=31=>3,32..=127=>4,128..=511=>5,512..=2047=>6,2048..=8191=>7,_=>8}}
++#[derive(Clone,Debug,Default,PartialEq,Eq)]pub struct WorkSeries{pub count:u64,pub n:u64,pub r:u64,pub min_n:u64,pub max_n:u64,pub n_bins:[u64;9]}
++impl WorkSeries{fn push(&mut self,w:Work){let n=w.charged_search_units;if self.count==0{self.min_n=n}else{self.min_n=self.min_n.min(n)}self.max_n=self.max_n.max(n);add(&mut self.count,1);add(&mut self.n,n);add(&mut self.r,w.charged_relation_queries);add(&mut self.n_bins[bucket(n)],1);}
++    fn json(&self)->String{format!("{{\"count\":{},\"N\":{},\"R\":{},\"minN\":{},\"maxN\":{},\"N_bins\":{:?}}}",self.count,self.n,self.r,self.min_n,self.max_n,self.n_bins)}}
++
++/// Fixed lead-major/probe-minor joint bins, never an event catalog.
++#[derive(Clone,Debug,PartialEq,Eq)]
++pub struct PairStats{pub count:u64,pub lead_sum_ns:u64,pub probe_sum_ns:u64,pub lead_min_ns:u64,pub lead_max_ns:u64,pub probe_min_ns:u64,pub probe_max_ns:u64,pub joint:[u64;64]}
++impl Default for PairStats{fn default()->Self{Self{count:0,lead_sum_ns:0,probe_sum_ns:0,lead_min_ns:0,lead_max_ns:0,probe_min_ns:0,probe_max_ns:0,joint:[0;64]}}}
++fn ns_bucket(ns:u64)->usize{NS_UPPER_EXCLUSIVE.iter().position(|&upper|ns<upper).unwrap_or(7)}
++impl PairStats{
++    fn push(&mut self,lead:u64,probe:u64){
++        if self.count==0{self.lead_min_ns=lead;self.probe_min_ns=probe}else{self.lead_min_ns=self.lead_min_ns.min(lead);self.probe_min_ns=self.probe_min_ns.min(probe)}
++        self.lead_max_ns=self.lead_max_ns.max(lead);self.probe_max_ns=self.probe_max_ns.max(probe);
++        add(&mut self.count,1);add(&mut self.lead_sum_ns,lead);add(&mut self.probe_sum_ns,probe);add(&mut self.joint[8*ns_bucket(lead)+ns_bucket(probe)],1);
++    }
++    fn json(&self)->String{if self.count==0{return format!("{{\"available\":false,\"count\":0,\"lead_sum_ns\":null,\"probe_sum_ns\":null,\"lead_min_ns\":null,\"lead_max_ns\":null,\"probe_min_ns\":null,\"probe_max_ns\":null,\"joint_lead_major_probe_minor\":{:?}}}",self.joint);}format!("{{\"available\":{},\"count\":{},\"lead_sum_ns\":{},\"probe_sum_ns\":{},\"lead_min_ns\":{},\"lead_max_ns\":{},\"probe_min_ns\":{},\"probe_max_ns\":{},\"joint_lead_major_probe_minor\":{:?}}}",self.count!=0,self.count,self.lead_sum_ns,self.probe_sum_ns,self.lead_min_ns,self.lead_max_ns,self.probe_min_ns,self.probe_max_ns,self.joint)}
++}
++#[cfg(all(target_os="linux",target_arch="x86_64"))]
++fn native_stamp()->Option<u64>{
++    #[repr(C)]struct Timespec{sec:i64,nsec:i64}
++    unsafe extern "C"{fn clock_gettime(clock:i32,out:*mut Timespec)->i32;}
++    let mut out=Timespec{sec:0,nsec:0};
++    if unsafe{clock_gettime(1,&mut out)}!=0||out.sec<0||!(0..1_000_000_000).contains(&out.nsec){return None;}
++    (out.sec as u64).checked_mul(1_000_000_000)?.checked_add(out.nsec as u64)
++}
++#[cfg(not(all(target_os="linux",target_arch="x86_64")))]fn native_stamp()->Option<u64>{None}
++#[cfg(test)]#[derive(Clone,Copy)]struct FakeClock{next:u64,fail_next:bool}
++#[cfg(test)]thread_local!{static TEST_CLOCK:Cell<Option<FakeClock>>=const{Cell::new(None)};}
++fn stamp()->Option<u64>{
++    #[cfg(test)]let fake:Option<Option<u64>>=TEST_CLOCK.with(|slot|slot.get().map(|mut clock|{
++        let value=if clock.fail_next{clock.fail_next=false;None}else{Some(clock.next)};
++        clock.next=clock.next.saturating_add(100);slot.set(Some(clock));value
++    }));
++    #[cfg(test)]let value=fake.unwrap_or_else(native_stamp);
++    #[cfg(not(test))]let value=native_stamp();
++    STATE.with(|s|{let mut s=s.borrow_mut();add(&mut s.report.counts.clock_reads,1);if value.is_none(){add(&mut s.report.counts.clock_errors,1);}});value
++}
++
++macro_rules! counts{($($f:ident),*$(,)?)=>{#[derive(Clone,Debug,Default,PartialEq,Eq)]pub struct Counts{$(pub $f:u64,)*}impl Counts{fn json(&self)->String{let mut s=String::from("{");$(write!(s,"\"{}\":{},",stringify!($f),self.$f).unwrap();)*s.pop();s.push('}');s}}}}
++counts!(epochs,q_entries_context_only,attempted,ancestor_excluded,no_later_quiet,scan_items,intervals,closed,reached,unreached,repeated,hit_intervals,reached_no_probe,
++    child_completed,child_partial,child_abandoned,private_quiet_probes,other_quiet_probes,errors,
++    sampled_intervals,sampled_closed,sampled_hits,sampled_no_hit,sampled_hits_without_pair,sampled_probe_started,sampled_probe_finished,sampled_probe_abandoned,clock_reads,clock_errors,pair_errors,legacy_target_probes);
++#[derive(Clone,Debug,Default,PartialEq,Eq)]pub struct Report{pub initialized:bool,pub enabled:bool,pub closed:bool,pub valid:bool,pub overflow:bool,pub counts:Counts,
++    pub close_reasons:[u64;5],pub expired:[u64;5],pub replies:[u64;3],pub completed_child:WorkSeries,pub partial_child:WorkSeries,pub hit_child:WorkSeries,pub pairs:[PairStats;3]}
++struct Reservation{id:u64,parent:u64,target:usize,before:Work,delta:Option<Work>,child_ok:bool,abandoned:bool,reached:bool,repeated:bool,probe:Option<usize>,sampled:bool,release_ns:Option<u64>,probe_started:bool,timed_outcome:Option<usize>}
++#[derive(Default)]struct State{report:Report,current:u64,next:u64,sample_cursor:u64,reservation:Option<Reservation>}
++const _:()=assert!(std::mem::size_of::<State>()<=STATE_CAP);
++fn error(s:&mut State){add(&mut s.report.counts.errors,1);}
++fn close(s:&mut State,reason:usize){if let Some(r)=s.reservation.take(){
++    add(&mut s.report.counts.closed,1);add(&mut s.report.close_reasons[reason],1);
++    add(if r.reached{&mut s.report.counts.reached}else{&mut s.report.counts.unreached},1);
++    if r.repeated{add(&mut s.report.counts.repeated,1);}
++    if let Some(replies)=r.probe{if !r.child_ok||r.delta.is_none(){error(s);return;}add(&mut s.report.counts.hit_intervals,1);add(&mut s.report.replies[replies],1);s.report.hit_child.push(r.delta.unwrap());}
++    else{add(&mut s.report.expired[reason],1);if r.reached{add(&mut s.report.counts.reached_no_probe,1);}}
++    if r.sampled{
++        add(&mut s.report.counts.sampled_closed,1);
++        if r.probe.is_some(){add(&mut s.report.counts.sampled_hits,1);if r.timed_outcome.is_none(){add(&mut s.report.counts.sampled_hits_without_pair,1);}}
++        else{add(&mut s.report.counts.sampled_no_hit,1);}
++        if r.timed_outcome.is_some()&&r.timed_outcome!=r.probe{add(&mut s.report.counts.pair_errors,1);}
++    }
++    if r.delta.is_none()&&!r.abandoned{error(s);}
++}}
++pub fn init(enabled:bool)->Result<(),String>{STATE.with(|s|{let mut s=s.borrow_mut();if s.current!=0||s.reservation.is_some(){return Err("reply census has live guards".into());}*s=State::default();s.report.initialized=true;s.report.enabled=enabled;OVERFLOW.with(|v|v.set(false));ON.with(|v|v.set(enabled));Ok(())})}
++pub fn snapshot()->Report{STATE.with(|s|{let s=s.borrow();let mut r=s.report.clone();r.closed=s.current==0&&s.reservation.is_none();r.overflow=OVERFLOW.with(Cell::get);let c=&r.counts;
++    r.valid=r.initialized&&r.closed&&!r.overflow&&c.errors==0&&c.epochs==1&&c.attempted==c.ancestor_excluded+c.no_later_quiet+c.intervals&&
++        c.intervals==c.closed&&c.closed==r.close_reasons.iter().sum::<u64>()&&c.closed==c.reached+c.unreached&&
++        c.closed==c.hit_intervals+r.expired.iter().sum::<u64>()&&c.reached==c.hit_intervals+c.reached_no_probe&&
++        c.intervals==c.child_completed+c.child_partial+c.child_abandoned&&c.child_completed==r.completed_child.count&&c.child_partial==r.partial_child.count&&
++        c.hit_intervals==r.hit_child.count&&c.hit_intervals==r.replies.iter().sum::<u64>()&&
++        c.clock_errors==0&&c.pair_errors==0&&c.legacy_target_probes==0&&c.sampled_hits_without_pair==0&&
++        c.sampled_intervals==c.intervals/SAMPLE_STRIDE&&c.sampled_closed==c.sampled_intervals&&
++        c.sampled_closed==c.sampled_hits+c.sampled_no_hit&&c.sampled_hits<=c.hit_intervals&&
++        c.sampled_no_hit<=c.closed-c.hit_intervals&&c.sampled_probe_abandoned==0&&
++        c.sampled_probe_started==c.sampled_probe_finished&&c.sampled_probe_finished==c.sampled_hits&&
++        c.clock_reads==c.sampled_intervals+2*c.sampled_hits&&r.pairs.iter().map(|p|p.count).sum::<u64>()==c.sampled_hits&&
++        r.pairs.iter().all(|p|p.joint.iter().sum::<u64>()==p.count);r})}
++pub fn finish(work:Work)->Result<String,String>{let r=snapshot();if !r.closed{return Err("reply census is not closed".into());}
++    let out=format!("{{\"schema\":\"rook2-q-reply-lookahead-cost-v1\",\"initialized\":{},\"enabled\":{},\"closed\":{},\"valid\":{},\"overflow\":{},\"owner_pid\":{},\"state_bytes\":{},\"counts\":{},\"close_reason_order\":[\"next-child\",\"cutoff\",\"normal-exit\",\"partial-stop\",\"unwind\"],\"close_reasons\":{:?},\"expired\":{:?},\"reply_counts_0_1_2\":{:?},\"completed_child_work\":{},\"partial_child_work\":{},\"hit_child_work_SUBSET\":{},\"native_work\":{{\"N\":{},\"R\":{}}},\"scope\":\"one unchecked-Q later quiet row index; child N/R once per interval,not elapsed time or readiness\"}}",
++        r.initialized,r.enabled,r.closed,r.valid,r.overflow,std::process::id(),std::mem::size_of::<State>(),r.counts.json(),r.close_reasons,r.expired,r.replies,r.completed_child.json(),r.partial_child.json(),r.hit_child.json(),work.charged_search_units,work.charged_relation_queries);
++    let mut out=out;out.pop();write!(out,",\"timing\":{{\"sample_stride\":{},\"clock\":\"CLOCK_MONOTONIC\",\"ns_upper_exclusive_first7\":{:?},\"last_bin\":\"16384+\",\"strata_0_1_2\":[{},{},{}],\"scope\":\"raw paired release-to-native-demand/probe spans include instrumentation and layout; no readiness or savings bound; missing strata unavailable\"}}}}",SAMPLE_STRIDE,NS_UPPER_EXCLUSIVE,r.pairs[0].json(),r.pairs[1].json(),r.pairs[2].json()).unwrap();
++    if out.len()>REPORT_CAP{return Err("reply census report cap".into());}ON.with(|v|v.set(false));Ok(out)}
++pub(crate) fn epoch(){STATE.with(|s|{let mut s=s.borrow_mut();if !s.report.initialized{return;}if s.current!=0||s.reservation.is_some(){error(&mut s);}add(&mut s.report.counts.epochs,1);s.sample_cursor=0;});}
++
++/// One scalar current-frame identity, restored by lexical guards; no frame log.
++pub(crate) struct Frame{id:Option<u64>,old:u64,normal:Cell<Option<bool>>,cutoff:Cell<bool>,_owner:PhantomData<Rc<()>>}
++impl Frame{pub(crate) fn enter()->Self{let(id,old)=if on(){STATE.with(|s|{let mut s=s.borrow_mut();let old=s.current;add(&mut s.next,1);s.current=s.next;add(&mut s.report.counts.q_entries_context_only,1);(Some(s.current),old)})}else{(None,0)};Self{id,old,normal:Cell::new(None),cutoff:Cell::new(false),_owner:PhantomData}}
++    pub(crate) fn finish(&self,ok:bool){self.normal.set(Some(ok));}pub(crate) fn cutoff(&self){self.cutoff.set(true);}}
++impl Drop for Frame{fn drop(&mut self){if let Some(id)=self.id{STATE.with(|state|{let mut s=state.borrow_mut();if s.current!=id{error(&mut s);}if s.reservation.as_ref().is_some_and(|r|r.parent==id){
++    let reason=if std::thread::panicking(){UNWIND}else if self.normal.get()==Some(false){PARTIAL}else if self.cutoff.get(){CUTOFF}else{NORMAL};close(&mut s,reason);}s.current=self.old;});}}}
++pub(crate) fn reach(index:usize){if on(){STATE.with(|s|{let mut s=s.borrow_mut();let current=s.current;if let Some(r)=s.reservation.as_mut().filter(|r|r.parent==current&&r.target==index){r.reached=true;}});}}
++pub(crate) fn repetition(index:usize,repeated:bool){if on(){STATE.with(|s|{let mut s=s.borrow_mut();let current=s.current;if let Some(r)=s.reservation.as_mut().filter(|r|r.parent==current&&r.target==index){r.repeated=repeated;}});}}
++pub(crate) fn probe(index:usize,quiet:bool,replies:usize){if !on()||!quiet{return;}STATE.with(|s|{let mut s=s.borrow_mut();add(&mut s.report.counts.private_quiet_probes,1);let current=s.current;
++    let Some(r)=s.reservation.as_mut().filter(|r|r.parent==current)else{return;};if r.target!=index{add(&mut s.report.counts.other_quiet_probes,1);return;}
++    if replies>2||r.probe.is_some()||!r.reached||r.repeated||!r.child_ok{error(&mut s);return;}r.probe=Some(replies);
++});}
++/// A launch follows all canonical current-child screens, immediately before its
++/// actual recursive call. Only the future row's kind/destination are inspected.
++pub(crate) struct Child{id:Option<u64>,_owner:PhantomData<Rc<()>>}
++impl Child{pub(crate) fn begin(admitted:bool,index:usize,moves:&[Move],parent:&Position,work:Work)->Self{
++    let ticket=if on()&&admitted{STATE.with(|state|{let mut s=state.borrow_mut();add(&mut s.report.counts.attempted,1);
++        if s.reservation.as_ref().is_some_and(|r|r.parent!=s.current){add(&mut s.report.counts.ancestor_excluded,1);return None;}
++        close(&mut s,NEXT);
++        let mut target=None;for(i,m)in moves.iter().enumerate().skip(index+1){add(&mut s.report.counts.scan_items,1);if m.kind()==MoveKind::Ordinary&&parent.board[m.to().0 as usize].is_empty(){target=Some(i);break;}}
++        let Some(target)=target else{add(&mut s.report.counts.no_later_quiet,1);return None;};
++        add(&mut s.next,1);let id=s.next;add(&mut s.report.counts.intervals,1);add(&mut s.sample_cursor,1);
++        let sampled=s.sample_cursor%SAMPLE_STRIDE==0;if sampled{add(&mut s.report.counts.sampled_intervals,1);}
++        s.reservation=Some(Reservation{id,parent:s.current,target,before:work,delta:None,child_ok:false,abandoned:false,reached:false,repeated:false,probe:None,sampled,release_ns:None,probe_started:false,timed_outcome:None});Some((id,sampled))
++    })}else{None};
++    if let Some((id,true))=ticket{let time=stamp();STATE.with(|state|{let mut s=state.borrow_mut();if let Some(r)=s.reservation.as_mut().filter(|r|r.id==id){r.release_ns=time;}else{add(&mut s.report.counts.pair_errors,1);}});}
++    Self{id:ticket.map(|(id,_)|id),_owner:PhantomData}
++}
++    pub(crate) fn finish(&mut self,work:Work,ok:bool){if let Some(id)=self.id.take(){STATE.with(|state|{let mut s=state.borrow_mut();let Some(r)=s.reservation.as_mut().filter(|r|r.id==id)else{error(&mut s);return;};let delta=diff(work,r.before);r.delta=Some(delta);r.child_ok=ok;
++        if ok{add(&mut s.report.counts.child_completed,1);s.report.completed_child.push(delta);}else{add(&mut s.report.counts.child_partial,1);s.report.partial_child.push(delta);}});}}
++}
++impl Drop for Child{fn drop(&mut self){if let Some(id)=self.id{STATE.with(|s|{let mut s=s.borrow_mut();if let Some(r)=s.reservation.as_mut().filter(|r|r.id==id){r.abandoned=true;add(&mut s.report.counts.child_abandoned,1);}else{error(&mut s);}});}}}
++
++/// Scalar ticket only; no Search, row or mutable TLS borrow crosses the call.
++pub(crate) struct Probe{id:Option<u64>,release:Option<u64>,start:Option<u64>,_owner:PhantomData<Rc<()>>}
++impl Probe{
++    pub(crate) fn begin(index:usize,quiet:bool)->Self{
++        let ticket=if on()&&quiet{STATE.with(|state|{let mut s=state.borrow_mut();let current=s.current;
++            let Some(r)=s.reservation.as_mut().filter(|r|r.parent==current&&r.target==index&&r.sampled)else{return None;};
++            if r.probe_started||!r.reached||r.repeated||!r.child_ok{add(&mut s.report.counts.pair_errors,1);return None;}
++            r.probe_started=true;let ticket=(r.id,r.release_ns);add(&mut s.report.counts.sampled_probe_started,1);Some(ticket)
++        })}else{None};
++        let start=if ticket.is_some(){stamp()}else{None};
++        Self{id:ticket.map(|p|p.0),release:ticket.and_then(|p|p.1),start,_owner:PhantomData}
++    }
++    pub(crate) fn finish(mut self,replies:usize){if let Some(id)=self.id.take(){
++        // After the scalar armed check, read before counter/aggregation work.
++        let end=stamp();STATE.with(|state|{let mut s=state.borrow_mut();add(&mut s.report.counts.sampled_probe_finished,1);
++            let current=s.current;
++            if !s.reservation.as_ref().is_some_and(|r|r.id==id&&r.parent==current&&r.sampled&&r.probe_started&&r.timed_outcome.is_none())||replies>2{add(&mut s.report.counts.pair_errors,1);return;}
++            let (Some(release),Some(start),Some(end))=(self.release,self.start,end)else{return;};
++            let (Some(lead),Some(probe))=(start.checked_sub(release),end.checked_sub(start))else{add(&mut s.report.counts.clock_errors,1);return;};
++            s.report.pairs[replies].push(lead,probe);s.reservation.as_mut().unwrap().timed_outcome=Some(replies);
++        });
++    }}
++}
++impl Drop for Probe{fn drop(&mut self){if self.id.is_some(){STATE.with(|state|{let mut s=state.borrow_mut();add(&mut s.report.counts.sampled_probe_abandoned,1);add(&mut s.report.counts.pair_errors,1);});}}}
++/// This arm stays canonical, but cannot supply a projected-kernel timing hit.
++pub(crate) fn legacy_probe(index:usize,quiet:bool){if on()&&quiet{STATE.with(|state|{let mut s=state.borrow_mut();let current=s.current;
++    if s.reservation.as_ref().is_some_and(|r|r.parent==current&&r.target==index){add(&mut s.report.counts.legacy_target_probes,1);}
++});}}
++
++#[cfg(test)]mod tests{
++    use super::*;use crate::types::Square;
++    fn work(n:u64,r:u64)->Work{Work{charged_search_units:n,charged_relation_queries:r}}
++    fn fixture()->(Position,[Move;3]){let p=Position::from_fen("7k/8/8/8/8/8/1R6/K7 w - - 0 1").unwrap();let a=Move::new(Square(9),Square(17),MoveKind::Ordinary);(p,[a,a,a])}
++    #[test]fn q_reply_lookahead_interval_index_and_nesting(){
++        init(true).unwrap();epoch();let(p,moves)=fixture();
++        {let frame=Frame::enter();let mut child=Child::begin(true,0,&moves,&p,work(10,2));
++            {let nested=Frame::enter();let mut refused=Child::begin(true,0,&moves,&p,work(11,2));refused.finish(work(12,3),true);reach(1);probe(1,true,2);nested.finish(true);}
++            child.finish(work(30,7),true);
++            // Same Move encoding at a different row index must not hit target1.
++            reach(2);probe(2,true,2);reach(1);repetition(1,false);probe(1,true,2);
++            frame.cutoff();frame.finish(true);}
++        let r=snapshot();assert!(r.valid&&r.closed);assert_eq!(r.counts.ancestor_excluded,1);
++        assert_eq!((r.counts.intervals,r.counts.hit_intervals,r.counts.other_quiet_probes),(1,1,1));
++        assert_eq!((r.completed_child.count,r.completed_child.n,r.completed_child.r),(1,20,5));
++        assert_eq!((r.hit_child.count,r.hit_child.n,r.hit_child.r),(1,20,5));assert_eq!(r.replies,[0,0,1]);
++    }
++    #[test]fn q_reply_lookahead_expiry_partial_unwind_and_caps(){
++        init(true).unwrap();epoch();let(p,moves)=fixture();
++        {let frame=Frame::enter();let mut child=Child::begin(true,0,&moves,&p,work(0,0));child.finish(work(3,1),true);reach(1);repetition(1,true);frame.finish(true);}
++        {let frame=Frame::enter();let mut child=Child::begin(true,0,&moves,&p,work(3,1));child.finish(work(4,1),false);frame.finish(false);}
++        let result=std::panic::catch_unwind(||{let _frame=Frame::enter();let _child=Child::begin(true,0,&moves,&p,work(4,1));panic!("controlled interval unwind");});assert!(result.is_err());
++        let r=snapshot();assert!(r.valid&&r.closed);assert_eq!(r.counts.repeated,1);assert_eq!(r.counts.child_abandoned,1);
++        assert_eq!(r.close_reasons,[0,0,1,1,1]);assert_eq!(r.expired,r.close_reasons);
++        assert!(std::mem::size_of::<State>()<=STATE_CAP);assert!(finish(work(4,1)).unwrap().len()<REPORT_CAP);
++    }
++
++    #[test]fn q_reply_lookahead_cost_pairs_stride_strata_clock_failure_and_cleanup(){
++        struct Reset(Option<FakeClock>);impl Drop for Reset{fn drop(&mut self){TEST_CLOCK.with(|c|c.set(self.0));}}
++        let _reset=Reset(TEST_CLOCK.with(|c|c.replace(Some(FakeClock{next:1000,fail_next:false}))));
++        fn interval(replies:Option<usize>){
++            let(p,moves)=fixture();let frame=Frame::enter();let mut child=Child::begin(true,0,&moves,&p,work(0,0));child.finish(work(3,1),true);
++            if let Some(n)=replies{reach(1);repetition(1,false);let ticket=Probe::begin(1,true);
++                // Keep the original model result despite a sampled clock failure.
++                ticket.finish(n);probe(1,true,n);}
++            frame.finish(true);
++        }
++        init(true).unwrap();epoch();
++        for replies in 0..3{for _ in 0..SAMPLE_STRIDE{interval(Some(replies));}}
++        let r=snapshot();assert!(r.valid&&r.closed);assert_eq!(r.counts.intervals,96);assert_eq!(r.counts.hit_intervals,96);
++        assert_eq!((r.counts.sampled_intervals,r.counts.sampled_hits,r.counts.clock_reads),(3,3,9));
++        for pair in &r.pairs{assert_eq!((pair.count,pair.lead_sum_ns,pair.probe_sum_ns),(1,100,100));assert_eq!(pair.joint[9],1);}
++        assert!(finish(work(1000,1000)).unwrap().len()<REPORT_CAP);
++
++        init(true).unwrap();epoch();for _ in 0..SAMPLE_STRIDE{interval(None);}
++        let r=snapshot();assert!(r.valid&&r.closed);assert_eq!((r.counts.sampled_intervals,r.counts.sampled_no_hit,r.counts.clock_reads),(1,1,1));
++        assert!(r.pairs.iter().all(|p|p.count==0&&p.json().contains("\"available\":false")&&p.json().contains("\"probe_sum_ns\":null")));
++
++        init(true).unwrap();epoch();for _ in 1..SAMPLE_STRIDE{interval(None);}
++        {let(p,moves)=fixture();let frame=Frame::enter();let mut child=Child::begin(true,0,&moves,&p,work(0,0));child.finish(work(1,0),false);frame.finish(false);}
++        let r=snapshot();assert!(r.valid&&r.closed);assert_eq!((r.counts.sampled_no_hit,r.counts.child_partial,r.close_reasons[PARTIAL],r.counts.clock_reads),(1,1,1,1));
++
++        init(true).unwrap();epoch();for _ in 1..SAMPLE_STRIDE{interval(None);}
++        TEST_CLOCK.with(|c|{let mut clock=c.get().unwrap();clock.fail_next=true;c.set(Some(clock));});interval(Some(2));
++        let r=snapshot();assert!(r.closed&&!r.valid);assert_eq!((r.counts.clock_errors,r.counts.clock_reads,r.counts.sampled_hits_without_pair),(1,3,1));
++        assert_eq!((r.counts.child_completed,r.counts.hit_intervals),(32,1));assert_eq!(r.pairs[2].count,0);
++
++        init(true).unwrap();epoch();for _ in 1..SAMPLE_STRIDE{interval(None);}
++        {let(p,moves)=fixture();let frame=Frame::enter();let mut child=Child::begin(true,0,&moves,&p,work(0,0));child.finish(work(3,1),true);reach(1);
++            TEST_CLOCK.with(|c|{let mut clock=c.get().unwrap();clock.next=0;c.set(Some(clock));});
++            let ticket=Probe::begin(1,true);ticket.finish(0);probe(1,true,0);frame.finish(true);}
++        let r=snapshot();assert!(r.closed&&!r.valid);assert_eq!(r.counts.clock_errors,1);assert_eq!(r.counts.sampled_hits_without_pair,1);
++
++        init(true).unwrap();epoch();for _ in 1..SAMPLE_STRIDE{interval(None);}
++        let result=std::panic::catch_unwind(||{let(p,moves)=fixture();let _frame=Frame::enter();let mut child=Child::begin(true,0,&moves,&p,work(0,0));child.finish(work(3,1),true);reach(1);let _ticket=Probe::begin(1,true);panic!("controlled sampled-probe unwind");});
++        assert!(result.is_err());let r=snapshot();assert!(r.closed&&!r.valid);assert_eq!(r.counts.sampled_probe_abandoned,1);assert_eq!(r.close_reasons[UNWIND],1);assert_eq!(r.counts.clock_reads,2);
++
++        // A second go resets phase but remains invalid for the one-go report.
++        init(true).unwrap();epoch();for _ in 1..SAMPLE_STRIDE{interval(None);}epoch();interval(None);
++        let r=snapshot();assert!(r.closed&&!r.valid);assert_eq!(r.counts.epochs,2);assert_eq!(r.counts.clock_reads,0);
++        init(false).unwrap();epoch();for _ in 0..64{interval(Some(2));}
++        let r=snapshot();assert!(r.valid&&r.closed);assert_eq!(r.counts.intervals,0);assert_eq!(r.counts.clock_reads,0);
++        assert!(std::mem::size_of::<State>()<=STATE_CAP);init(false).unwrap();
++    }
++}
+--- a/src/quiescence.rs
++++ b/src/quiescence.rs
+@@ -218,6 +218,8 @@
+ 
+     /// Native root workers retain their already validated call permission.
+     pub(crate) fn begin_owned_sequence(&mut self, limits: Limits) {
++        #[cfg(feature = "q-reply-lookahead-cost")]
++        crate::q_reply_lookahead_cost::epoch();
+         self.timing = None;
+         self.stats = Stats::default();
+         self.evaluator.stats = EvalStats::default();
+@@ -270,6 +272,8 @@
+         entry: Entry, checked: Option<bool>, replies_available: bool,
+         parent: O::Parent, observer: &mut O,
+     ) -> Result<i32, Stopped> {
++        #[cfg(feature = "q-reply-lookahead-cost")]
++        let _reply_frame = crate::q_reply_lookahead_cost::Frame::enter();
+         let entry_work = if O::ENABLED { self.work() } else { Work::default() };
+         let mut frame = O::Frame::default();
+         // The one shared body retains all early returns. The wrapper observes
+@@ -301,6 +305,9 @@
+ 
+             let mut influence = None;
+             let coherent_geometry = self.geometry_permission();
++            #[cfg(feature = "q-reply-lookahead-cost")]
++            let observe_reply = coherent_geometry && !checked && !DIAGNOSTICS && !O::ENABLED
++                && !cfg!(any(feature = "branch-transactions", feature = "child-preparation"));
+             // This activation alone owns any early tactical row. A prior node,
+             // reused reply list or discarded preparation grants no later lease.
+             let mut q_inventory_prepared = false;
+@@ -388,6 +395,8 @@
+             let king = position.piece_squares(position.side, PieceKind::King)[0];
+             let enemy_king = position.piece_squares(position.side.opponent(), PieceKind::King)[0];
+             for index in 0..count {
++                #[cfg(feature = "q-reply-lookahead-cost")]
++                if observe_reply { crate::q_reply_lookahead_cost::reach(index); }
+                 let movement = self.candidates[ply].moves[index];
+                 if DIAGNOSTICS {
+                     self.stats.examined += 1;
+@@ -480,17 +489,31 @@
+                             let child = node.child(&self.evaluator.root, movement);
+                             history.push(&child.position, Some(movement));
+                             let repeats = history.repetition_count(true) > 0;
++                            #[cfg(feature = "q-reply-lookahead-cost")]
++                            if observe_reply { crate::q_reply_lookahead_cost::repetition(index, repeats); }
+                             if !repeats {
+                                 if DIAGNOSTICS {
+                                     self.stats.reply_probes += 1;
+                                 }
++                                #[cfg(feature = "q-reply-lookahead-cost")]
++                                let cost_quiet = observe_reply && movement.kind() == MoveKind::Ordinary
++                                    && position.board[movement.to().0 as usize].is_empty();
+                                 let replies = if let Some(checkers) = projected_checkers {
+-                                    movegen::legal_replies_up_to_two_with_projected(
+-                                        &child.position, &mut self.candidates[ply + 1], checkers)
++                                    #[cfg(feature = "q-reply-lookahead-cost")]
++                                    let ticket = crate::q_reply_lookahead_cost::Probe::begin(index, cost_quiet);
++                                    let replies = movegen::legal_replies_up_to_two_with_projected(
++                                        &child.position, &mut self.candidates[ply + 1], checkers);
++                                    #[cfg(feature = "q-reply-lookahead-cost")]
++                                    ticket.finish(replies);
++                                    replies
+                                 } else {
++                                    #[cfg(feature = "q-reply-lookahead-cost")]
++                                    crate::q_reply_lookahead_cost::legacy_probe(index, cost_quiet);
+                                     movegen::legal_replies_up_to_two(
+                                         &child.position, &mut self.candidates[ply + 1])
+                                 };
++                                #[cfg(feature = "q-reply-lookahead-cost")]
++                                crate::q_reply_lookahead_cost::probe(index, cost_quiet, replies);
+                                 if replies > 1 {
+                                     history.pop();
+                                     continue;
+@@ -529,6 +552,9 @@
+                     capture_exception,
+                     ..entry
+                 };
++                #[cfg(feature = "q-reply-lookahead-cost")]
++                let mut _reply_child = crate::q_reply_lookahead_cost::Child::begin(observe_reply,
++                    index, self.candidates[ply].as_slice(), &position, self.work());
+                 let returned = if O::ENABLED {
+                     let parent = O::parent(&node.retained);
+                     self.visit_q_impl(&mut child, history, child_entry, child_checked,
+@@ -537,6 +563,8 @@
+                     self.visit_q(&mut child, history, child_entry, child_checked, complete_replies)
+                 };
+                 history.pop();
++                #[cfg(feature = "q-reply-lookahead-cost")]
++                _reply_child.finish(self.work(), returned.is_ok());
+                 let score = -returned?;
+                 if score > best {
+                     best = score;
+@@ -554,12 +582,16 @@
+                         if DIAGNOSTICS {
+                             self.stats.cutoffs += 1;
+                         }
++                        #[cfg(feature = "q-reply-lookahead-cost")]
++                        _reply_frame.cutoff();
+                         break;
+                     }
+                 }
+             }
+             Ok(best.min(evaluation_upper))
+         })();
++        #[cfg(feature = "q-reply-lookahead-cost")]
++        _reply_frame.finish(returned.is_ok());
+         if O::ENABLED {
+             if let Ok(score) = returned {
+                 observer.leave(frame, node.retained, score,
+@@ -978,3 +1010,6 @@
+ #[cfg(test)]
+ #[path = "quiescence/q_checker_handoff_tests.rs"]
+ pub(crate) mod q_checker_handoff_tests;
++
++#[cfg(all(test, feature = "q-reply-lookahead-cost"))]
++mod q_reply_lookahead_tests;
+--- a/src/quiescence/q_reply_lookahead_tests.rs
++++ b/src/quiescence/q_reply_lookahead_tests.rs
+@@ -0,0 +1,39 @@
++//! Small native-owner parity controls; no artificial runtime reply rows.
++use super::*;
++use crate::engine::Search;
++use crate::q_reply_lookahead_cost as census;
++fn enabled()->bool{!cfg!(any(feature="branch-transactions",feature="child-preparation"))}
++fn owned<const D:bool>(on:bool,fen:&str,budget:usize,limit:Option<u64>)->(Result<crate::ordinary::Outcome,Stopped>,Search<D>,SearchHistory,census::Report){
++    census::init(on).unwrap();let p=Position::from_fen(fen).unwrap();let mut s=Search::<D>::new(&p);s.config.tts_bytes=65536;s.set_threads(budget).unwrap();
++    s.evaluator.set_owner_local_inventory(true).unwrap();s.evaluator.set_q_owner_local_inventory(true).unwrap();let mut h=SearchHistory::new(&p);
++    let out=s.run_iterations(p,&mut h,2,Limits{nodes:limit}).map_err(|e|match e{crate::ordinary::Error::Stopped(why)=>why,other=>panic!("unexpected owner failure: {other:?}")});let report=census::snapshot();assert!(report.valid&&report.closed);assert_eq!(h.search_ply(),0);
++    (out,s,h,report)
++}
++fn equal<const D:bool>(a:&Search<D>,b:&Search<D>){assert_eq!(a.work(),b.work());assert_eq!(a.stats,b.stats);assert_eq!(a.evaluator.stats,b.evaluator.stats);
++    assert_eq!(a.learning.history,b.learning.history);assert_eq!(a.learning.killers,b.learning.killers);assert_eq!(a.learning.total,b.learning.total);
++    assert_eq!(a.pv,b.pv);assert_eq!(a.pv_len,b.pv_len);for(x,y)in a.candidates.iter().zip(b.candidates.iter()){assert_eq!(x.as_slice(),y.as_slice());}}
++#[test]fn q_reply_lookahead_actual_owned_results_and_history_match(){
++    for budget in[1,3]{for fen in["7k/7p/5KQ1/8/8/8/8/8 w - - 0 1","7k/8/8/8/8/8/1R6/K7 w - - 0 1"]{
++        let(a,sa,ha,off)=owned::<false>(false,fen,budget,None);let(b,sb,hb,on)=owned::<false>(true,fen,budget,None);
++        assert_eq!(a.as_ref().map(|o|(o.score,&o.pv,o.work)),b.as_ref().map(|o|(o.score,&o.pv,o.work)));equal(&sa,&sb);assert_eq!(ha.search_path(),hb.search_path());
++        assert!(a.is_ok()&&b.is_ok());assert_eq!(off.counts.attempted,0);assert_eq!(off.counts.clock_reads,0);assert!(on.counts.q_entries_context_only>0);
++        if !enabled(){assert_eq!(on.counts.attempted,0);}
++        assert_eq!(on.counts.intervals,on.counts.closed);assert_eq!(on.hit_child.count,on.counts.hit_intervals);
++        // A hit is not assumed for these small owner fixtures. Counter-model
++        // controls exercise exact index/hit/nesting; future original35/43 count it.
++    }}
++}
++#[derive(Default)]struct Seen(usize);
++impl Observer for Seen{const ENABLED:bool=true;type Parent=();type Frame=();fn parent(_: &Retained){}fn enter(&mut self,_:&Position,_:Entry,_:Option<Move>,_:(),_:Retained,_:bool,_:Work){self.0+=1;}fn stage(&mut self,_:EvaluationStage){}fn ordered(&mut self){}fn leave(&mut self,_:(),_:Retained,_:i32,_:&[Move],_:Work){}}
++#[test]fn q_reply_lookahead_public_diagnostic_observed_and_stop_keep_native_paths(){
++    let fen="7k/7p/5KQ1/8/8/8/8/8 w - - 0 1";
++    for limit in[None,Some(1)]{let(a,sa,ha,_)=owned::<true>(false,fen,1,limit);let(b,sb,hb,r)=owned::<true>(true,fen,1,limit);
++        assert_eq!(a.as_ref().map(|o|(o.score,&o.pv,o.work)),b.as_ref().map(|o|(o.score,&o.pv,o.work)));equal(&sa,&sb);assert_eq!(ha.search_path(),hb.search_path());assert_eq!(r.counts.attempted,0);if limit.is_none(){assert!(a.is_ok()&&b.is_ok());}else{assert_eq!(a.as_ref().err(),Some(&Stopped::NodeLimit(1)));}}
++    for observed in[false,true]{census::init(true).unwrap();let p=Position::from_fen(fen).unwrap();let mut s=Search::<false>::new(&p);let mut node=s.prepare_root(p);
++        let mut h=SearchHistory::new(&p.null_child());h.push(&p,None);let e=Entry{ply:1,target:1,iteration_depth:1,lower:-10000,upper:10000,analysis:0,capture_exception:false};
++        let parent=node.retained;let mut seen=Seen::default();
++        if observed{s.search_subtree_observed(&mut node,&mut h,e,Limits::default(),&parent,&mut seen).unwrap();assert!(seen.0>0);}
++        else{s.search_subtree(&mut node,&mut h,e,Limits::default()).unwrap();}
++        let r=census::snapshot();assert!(r.valid&&r.closed);assert_eq!(r.counts.attempted,0);assert_eq!(h.search_ply(),1);
++    }
++}
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -192,6 +192,12 @@
+ 
+     pub fn configured_threads(&self) -> Result<usize, String> {
+         Ok(self.search.as_ref().ok_or("search is currently active")?.configured_threads())
++    }
++
++    #[cfg(feature = "q-reply-lookahead-cost")]
++    pub fn finish_q_reply_lookahead_cost(&self) -> Result<String, String> {
++        let search = self.search.as_ref().ok_or("search is active")?;
++        crate::q_reply_lookahead_cost::finish(search.work())
+     }
+ 
+     pub fn finish_colors_report(&mut self) -> Result<String, String> {
