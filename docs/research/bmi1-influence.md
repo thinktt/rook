@@ -36,3 +36,20 @@ Independent source/image assessment: /home/legolas/agent-memos/imp2-influence-bm
 SHA256 `f9e19d3dfe0b9773c830074ed8da6fd8b63941cd8876cf2a8d4e9e89e196cc7a`. It recommended BMI1/LZCNT together;
 the owner narrows the selected prototype to BMI1 because the concrete opportunity
 is lowbit/prefix-mask arithmetic, while highest-bit is already lowered to BSR.
+
+The isolated prototype is now [source-ready](../../experiments/multicore-feasibility/bmi1-influence/source-ready.json)
+(edeab15c):77 compiler-input files, not a candidate ID. Parent
+[source review](../../experiments/multicore-feasibility/bmi1-influence/parent-source-review.md)
+confirms unchanged numerical text and baseline/canonical identities. The
+[admission tools](../../experiments/multicore-feasibility/bmi1-influence-admission/plan.md)
+select21 focused executions in10 groups plus one generic build and actual
+lowering. Guarded imports, compilation and all native work are UNRUN while
+Imp3 holds the machine for a separately authorized performance study. No900s
+admission clock or CPU14 timing window has started.
+
+A separate [paired-ray prototype](../../experiments/multicore-feasibility/paired-influence/source-plan.md)
+uses wrapping subtraction/byte-swap for opposite file/diagonal rays and a2KiB
+rank lookup. Its76-input map is source-ready58f8d9ce, also unbuilt. It retains
+the original outer builder and accumulator without the BMI1 selector. Keep
+these candidates isolated; BMI1 receives the first compiler admission after
+resource release, and no paired compiler/timing lane is selected yet.

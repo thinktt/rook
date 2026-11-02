@@ -47,6 +47,13 @@ coordinator lowbit/prefix-mask sequences in coherent Influence. It preserves one
 numerical body and portable fallback, selects once per evaluator, and requires
 actual lowering/numerical evidence before timing. Highest-bit already uses BSR;
 no LZCNT benefit, hardware speedup or broader ISA/worker redesign is assumed.
+Its77-input prototype and21-control admission plan are source-ready but unrun.
+A separate76-input paired-ray prototype replaces opposite-direction geometry
+with subtraction/byte-swap and a2KiB rank table while retaining the original
+outer builder/accumulator. Parent source review finds no contradiction; numeric
+and compiler evidence remain missing. Neither prototype is combined or adopted.
+Imp3 holds all build/native/compiler work for its independent timing window;
+BMI1 will receive the first serialized compiler admission after release.
 
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers
