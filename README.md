@@ -28,6 +28,11 @@ cases split 27 faster/27 slower. Preserve both options and the established
 reference; this is a limited aggregate gain. Its generic compiler proof removes a 160-byte Q entry
 snapshot; that proof does not establish the cause of the PGO timing difference.
 
+Its [one-thread repeat against accepted serial](experiments/multicore-feasibility/one-thread-serial-repeat/report.md)
+measured 0.753% and 0.497% more search time, pooled 0.625%, with matching CPU
+overhead. This supports close net one-thread performance on the 54-case suite;
+it does not establish a universal within-1% bound.
+
 The preserved `2bf44cd3` image averaged 58.136s versus 58.459s for c242 in
 two earlier [matched 54-case rounds](experiments/multicore-feasibility/tt-prefetch-repeat/report.md).
 That image passed its own local regular12 pre-gate and focused session checks;

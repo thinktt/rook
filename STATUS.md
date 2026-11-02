@@ -19,7 +19,8 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-thread leader |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Fourth-worker observation | [Q reply-lookahead count](experiments/multicore-feasibility/q-reply-lookahead-count/report.md): 24,514/228,914 actual target probes on cases35/43, with short logical preceding-child work; no worker or speed claim |
-| Current investigation | Entry-borrow PGO702 and [repeat216](experiments/multicore-feasibility/q-entry-position-borrow-repeat/report.md) pass. The [one-thread/serial repeat](experiments/multicore-feasibility/one-thread-serial-repeat/plan.md) is frozen to assess overhead reliability; [paired Q cost observer](experiments/multicore-feasibility/q-reply-lookahead-cost/plan.md) remains source-ready/uncompiled. |
+| One-thread reliability | [Two-pass serial comparison](experiments/multicore-feasibility/one-thread-serial-repeat/report.md) passes all216 lives: overhead0.753%/0.497%, pooled0.625% wall/0.624% CPU; no universal bound |
+| Current investigation | Preparing finite admission/execution of the [paired Q cost observer](experiments/multicore-feasibility/q-reply-lookahead-cost/plan.md), still uncompiled. Cache-peer4 remains a source-reviewed reserve. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
