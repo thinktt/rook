@@ -1,7 +1,7 @@
 # Demanded FULL cache peer: source-reviewed reserve
 
-This is a distinct, plausible, untried four-thread graph, not a selected
-implementation. Keep both whole-color helpers and move the actual FULL pawn/cache
+The initial source review below described a distinct, then-untried four-thread
+graph. Its later bounded generic result is recorded at the end of this note. Keep both whole-color helpers and move the actual FULL pawn/cache
 chain to a third helper. The coordinator could start its existing direct-row
 inventory preparation earlier. There is no speculative branch or pawn selection.
 
@@ -68,3 +68,20 @@ final-N/R ledger; retain strict original post/work projections and focused actua
 N/R controls without pretending those are an independent workload ledger. No
 native run has started at this recommendation checkpoint; source/proof/controls
 and bounded tools are being prepared in the isolated experiment directory.
+
+
+## Generic result and selected continuation
+
+The [separate measurement](../../experiments/multicore-feasibility/full-cache-peer-four-measurement/report.md)
+passes all60 searches/700 posts and5 idle lives on exact generic42135c06. Summed
+case medians improve1.188% against matching3 and0.560% against preservedfa49/3,
+with31.74%/32.57% more whole-native CPU. Cases35/08 improve;43 loses with separated
+matched ranges in all cases. Refactor drift is+0.581% inline and+0.636% at3.
+This supports one unchanged-source own-PGO/full54 discriminator, not adoption or
+a universal gain. Preserve both the current PGO leaders and this generic option.
+
+The original900s setup attempt failed without search observations; both cfg-only
+test repairs and post-build metadata admission fixes are preserved in its
+[admission record](../../experiments/multicore-feasibility/full-cache-peer-four/admission-report.md).
+The later measurement has its own600s clock and ends its terminal audit at194.809s.
+No successful test, build or search was repeated to relabel the old attempt.

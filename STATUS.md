@@ -201,14 +201,20 @@ No new native lane has begun. Retained images
 and main remain unchanged.
 
 
-The isolated cache-peer4 source now passes38 focused executions (19 retained and
-19 completed after test-only child-preparation fixture repairs). One generic
-source03 binary42135c06 is built and separately admitted. The original900s
-combined attempt is **incomplete and failed**: it reached no search or idle
-measurement; its saved admission/terminal reparse completed after that deadline.
-The test fixtures and build-adapter metadata handling required repair; no
-production correction or successful build repeat was needed. All failures and
-three source snapshots remain preserved. A separate measurement-only job is
-selected for the never-started60+5 lives, reusing the exact checks and image with
-its own declared600s clock. Its work will not be claimed within the failed900s
-attempt, and no four-thread speed result exists yet.
+The [cache-peer4 generic comparison](experiments/multicore-feasibility/full-cache-peer-four-measurement/report.md)
+passes60 searches/700 posts and five idle checks on the admitted source03 binary
+42135c06. Summed three-case search medians are7.124626s at four threads versus
+7.210299s for matching three threads (1.188% lower) and7.164714s for preserved
+fa49 three threads (0.560% lower). Whole-native CPU increases31.74%/32.57%.
+Cases35/08 improve and43 loses, with separated matched3/4 ranges in all three;
+35 supplies more than the net aggregate gain. Common refactor drift is+0.581%
+at one thread and+0.636% at three. Maximum per-life RSS is19,800KiB and all five
+idle windows record0 ticks. This is a small generic opportunity with inefficient
+scaling, not a new PGO leader or qualification/adoption claim.
+
+All38 focused executions and one actual build are reused. The earlier900s
+combined attempt remains failed with no benchmark lives; saved admission occurred
+after that deadline. The separate600s measurement job finishes its terminal audit
+at194.809s, with no tests/builds/repeats. An unchanged own-PGO/full54 lane is selected
+to price breadth and complete1/2/3/4 costs; no new source or timing has started.
+CCC remains the preserved latest research PGO option.
