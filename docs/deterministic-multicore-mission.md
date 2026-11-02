@@ -31,10 +31,11 @@ Choose experiments by their expected value, from small changes to substantially
 different execution architectures. Reuse existing numerical kernels and evidence
 where useful, without requiring a new design to fit the existing structure.
 
-Imp2-lead owns architecture, strategy and critical review. Imp2 carries out
-delegated implementation and experiments. Keep coordination lightweight and
-document what was tried, what happened and what we learned. Successful research
-code may become the production implementation.
+Imp2 owns architecture, strategy, implementation and experiments. Imp2-lead
+is an independent adviser for consequential architectural questions and difficult
+problems, consulted selectively. Keep coordination lightweight and document what
+was tried, what happened and what we learned. Successful research code may become
+the production implementation.
 
 Imp2 may use GPT-6.1 Sol subagents at any available thinking level and replace
 them as needed. Imp2-lead may use one Astra subagent at a time, at any available

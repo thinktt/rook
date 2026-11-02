@@ -29,12 +29,12 @@ engine and never use expected answers as a runtime answer database.
 
 ## Ownership and collaboration
 
-For this deterministic multicore research task, `imp2-lead` owns architecture,
-strategy and critical review. Imp2 carries out delegated implementation and
-experiments, makes routine engineering decisions independently, and may delegate
-bounded work to its Sol team. Keep coordination lightweight; routine execution
-does not require another approval round. Follow the lead's current bounded
-implementation and experiment assignments.
+For this deterministic multicore research task, Imp2 owns architecture, strategy,
+engineering and experiments, and may delegate bounded work to its Sol team.
+`imp2-lead` is an independent adviser; consult selectively for consequential
+architectural decisions, significant uncertainty, or difficult problems. Provide
+focused questions and evidence, retain the final decision, and keep coordination
+lightweight. Routine implementation and experiments need no adviser approval.
 
 Imp3 retains ownership of the separate release-builder/pipeline task. This
 research instruction does not redirect that work or expand qualification scope.
