@@ -12,7 +12,14 @@ passes324 lives, with pooled1.593% lower search wall than preserved CCC3 and
 in both,11 lose in both and7 are mixed. This supports retaining a four-thread
 option, not universal scaling or qualification. Its same-image3 regresses0.578%
 against CCC3, so the earlier three-thread references remain preserved. Exact
-behavioral qualification is the next priority; main/release are unchanged.
+behavioral checks now pass mode4 regular12/632 and short1/3/4. A distinct
+default1 diagnostic companion passes7,673 mandatory cases; these scopes remain
+separate. The initial wire-launch permission error and same-clock metadata-only
+continuation are preserved in the
+[behavior report](../../experiments/multicore-feasibility/full-cache-peer-four-behavior/report.md).
+Exact source03 integration into the research worktree is selected, preserving
+default1/opt-in flags and the qualified ELF as a separate artifact. Main/release
+are unchanged; external acceptance and production/performance qualification remain open.
 
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers

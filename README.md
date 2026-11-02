@@ -18,7 +18,13 @@ observations, with case43 still regressing. A subsequent
 confirmed aggregate gains of1.482% and1.703% versus preserved CCC3, pooled1.593%
 with31.191% more CPU. Of54 cases,36 improved in both passes,11 lost in both
 and7 were mixed. All324 repeat lives passed; this remains descriptive evidence,
-with behavioral qualification and adoption separate. All872 earlier native lives passed; the original
+with qualification scope and adoption separate. Subsequent
+[local behavioral checks](experiments/multicore-feasibility/full-cache-peer-four-behavior/report.md)
+passed mode4 regular12/632 plus short controls in modes1/3/4. A distinct
+same-source default1 diagnostic companion passed all7,673 mandatory cases.
+The launcher permission failure and metadata-only repair remain recorded;
+the ordinary image was unchanged. External acceptance and production/performance
+qualification remain separate. All872 earlier native lives passed; the original
 saved-auditor CPU-mask failure remains recorded alongside the passing corrected
 read-only audit, with no native/merge repeat. The prior three-thread options below
 remain preserved and remain the reference for three-thread use.

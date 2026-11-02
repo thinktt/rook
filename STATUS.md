@@ -13,15 +13,15 @@ lessons, unresolved obligations and the exact point at which work stopped.
 |---|---|
 | Retained performance reference | `9287c579`, own profile `84c8606e`, isolated source71, with `--tt-prefetch` and both inventory hooks |
 | Latest three-thread option, small repeated aggregate gain | Q entry-borrow `cccfd4a0`/profile `3b1d574b`: two-pass mean **57.386202s** versus **57.448183s** for 9287, 0.108% lower; pooled cases split 27/27 |
-| Latest matched full54 repeat | Two-pass mean **57.598582s** versus **57.770969s** for previous `2bf44cd3`, 0.298% lower; both passes favor the new build, 40/54 pooled cases faster |
+| Preserved checker full54 repeat | Two-pass mean **57.598582s** versus **57.770969s** for previous `2bf44cd3`, 0.298% lower; both passes favor the new build, 40/54 pooled cases faster |
 | Retained comparisons | Prefetch `2bf44cd3`/profile `cd2261a8` and c242/profile `1a81bdac` remain preserved with their own local pre-gate evidence |
-| Fidelity scope | 450e:38 focused executions, generic60+5, PGO872 lives with corrected saved audit, and324 exact-image repeat lives; behavioral qualification pending. ccc: 51 focused executions, generic 60 and PGO 702 lives; 9287: own focused/full54/repeat checks. Earlier 2bf/c242 passed their own local regular12/session checks; prefetch generic companion passed mandatory fixtures at one thread. Qualification does not transfer. |
+| Fidelity scope | 450e:38 focused executions, generic60+5, PGO872 lives, repeat324, exactmode4 regular12/632 and short1/3/4 pass. Same-source default1 companion passes7,673 mandatory cases; library320pass/1ignored,diag209/dev2. Original launcher failure preserved beside passing continuation. ccc/9287/2bf/c242 retain their own separate evidence; qualification does not transfer. |
 | Canonical research source | Practical two-thread checkpoint, **not** the isolated three-/four-thread options |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Parked Q lookahead policy | [Paired costs](experiments/multicore-feasibility/q-reply-lookahead-cost/report.md): raw existing-probe work47.034/75.461ns per proposed selection on35/43 before transport/producer costs; no worker built |
 | One-thread reliability | [Two-pass serial comparison](experiments/multicore-feasibility/one-thread-serial-repeat/report.md) passes all216 lives: overhead0.753%/0.497%, pooled0.625% wall/0.624% CPU; no universal bound |
 | Provisional four-thread option | `450e0bc5`/profile `eedd051f`: initial full54−1.632% versus CCC3; exact-image repeat−1.482%/−1.703%, pooled−1.593% at+31.191% CPU. Pooled39/54 faster;36 faster in both passes,11 slower in both,7 mixed. Same-image3 remains slower than CCC3. |
-| Current investigation | Exact-image repeat passed all324 lives/3744 posts without retries or source/build/profile changes. Closing evidence; proportional exact-image behavioral qualification is next. The paired Q-cost policy is measured/parked. |
+| Current investigation | Local finite behavioral closure passed; exact source03 integration into this research worktree is selected, with no bundled cleanup/default changes or new binary claim. Main/release remain separate. The paired Q-cost policy is measured/parked; staged Influence remains a source-only reserve. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
