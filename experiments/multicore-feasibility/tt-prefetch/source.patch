@@ -1,0 +1,469 @@
+--- a/src/bin/rook2.rs
++++ b/src/bin/rook2.rs
+@@ -75,6 +75,7 @@
+     let mut inspect_color_layout = false;
+     let mut owner_local_inventory = false;
+     let mut q_owner_local_inventory = false;
++    let mut tt_prefetch = false;
+     #[cfg(feature = "child-preparation")]
+     let mut child_budget = None;
+     for option in std::env::args().skip(1) {
+@@ -92,6 +93,7 @@
+             "--inspect-color-layout" => inspect_color_layout = true,
+             "--owner-local-inventory" => owner_local_inventory = true,
+             "--q-owner-local-inventory" => q_owner_local_inventory = true,
++            "--tt-prefetch" => tt_prefetch = true,
+             _ if option.starts_with("--threads=") => {
+                 requested_threads = thread_request(&option["--threads=".len()..])?;
+             }
+@@ -104,6 +106,8 @@
+     }
+     // Disable development counters and root traces in the ordinary binary.
+     let mut session = Session::<false>::default();
++    session.set_tt_prefetch(tt_prefetch)
++        .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
+     session.set_owner_local_inventory(owner_local_inventory)
+         .map_err(|message| Failure::Message(format!("rook2: {message}\n")))?;
+     session.set_q_owner_local_inventory(q_owner_local_inventory)
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -12,6 +12,35 @@
+ 
+ pub(crate) const PLIES: usize = 64;
+ 
++#[cfg(test)]
++mod tt_prefetch_tests {
++    use super::*;
++    struct AlternateHost;
++    impl Host for AlternateHost { const ACTIVE: bool = false; }
++
++    #[test]
++    fn tt_prefetch_option_survives_host_conversion_and_table_replacement() {
++        let position = Position::from_fen("7k/8/8/8/8/8/8/7K w - - 0 1").unwrap();
++        let mut search = Search::<false>::new(&position);
++        assert!(!search.tt_prefetch);
++        search.set_tt_prefetch(true);
++        search.config.tts_bytes = 96;
++        search.ensure_table().unwrap();
++        let (mut active, _) = search.map_host(AlternateHost);
++        assert!(active.tt_prefetch);
++        active.config.tts_bytes = 144;
++        active.ensure_table().unwrap();
++        assert_eq!(active.remembered.as_ref().unwrap().group_count(), 3);
++        assert!(active.tt_prefetch);
++        let (mut saved, _) = active.map_host(NoHost);
++        assert!(saved.tt_prefetch);
++        saved.set_tt_prefetch(false);
++        saved.config.tts_bytes = 96;
++        saved.ensure_table().unwrap();
++        assert!(!saved.tt_prefetch);
++    }
++}
++
+ #[derive(Clone, Copy, Debug)]
+ pub struct Config {
+     pub selectivity: i32,
+@@ -40,6 +69,10 @@
+     pub(crate) learning: Learning,
+     pub(crate) remembered: Option<RememberedTable>,
+     table_bytes: usize,
++    // Private physical-only experiment, disabled for every default/public caller.
++    pub(crate) tt_prefetch: bool,
++    #[cfg(test)]
++    pub(crate) tt_prefetch_test_calls: usize,
+     // Valid only inside a guarded owned-root call; never a Node certificate.
+     coherent_geometry: bool,
+     pub(crate) pv: [[Move; PLIES]; PLIES],
+@@ -148,6 +181,9 @@
+                 .as_ref()
+                 .map(RememberedTable::research_clone),
+             table_bytes: self.table_bytes,
++            tt_prefetch: self.tt_prefetch,
++            #[cfg(test)]
++            tt_prefetch_test_calls: self.tt_prefetch_test_calls,
+             coherent_geometry: self.coherent_geometry,
+             pv: self.pv,
+             pv_len: self.pv_len,
+@@ -212,6 +248,9 @@
+             learning: Learning::default(),
+             remembered: None,
+             table_bytes: 0,
++            tt_prefetch: false,
++            #[cfg(test)]
++            tt_prefetch_test_calls: 0,
+             coherent_geometry: false,
+             pv: [[Move::NONE; PLIES]; PLIES],
+             pv_len: [0; PLIES],
+@@ -337,6 +376,10 @@
+ 
+     pub fn configured_threads(&self) -> usize { self.evaluator.configured_threads() }
+ 
++    /// Default-off physical-only research option; no table value is inspected.
++    #[doc(hidden)]
++    pub fn set_tt_prefetch(&mut self, enabled: bool) { self.tt_prefetch = enabled; }
++
+     /// Transfer reusable storage; changing a host neither clones nor allocates search buffers.
+     pub fn map_host<N: Host>(self, host: N) -> (Search<DIAGNOSTICS, N>, H) {
+         let Self {
+@@ -348,6 +391,9 @@
+             learning,
+             remembered,
+             table_bytes,
++            tt_prefetch,
++            #[cfg(test)]
++            tt_prefetch_test_calls,
+             coherent_geometry: _,
+             pv,
+             pv_len,
+@@ -367,6 +413,9 @@
+                 learning,
+                 remembered,
+                 table_bytes,
++                tt_prefetch,
++                #[cfg(test)]
++                tt_prefetch_test_calls,
+                 coherent_geometry: false,
+                 pv,
+                 pv_len,
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -517,6 +517,21 @@
+ }
+ 
+ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
++    /// Only the MAIN actual-child site calls this. The authoritative modulo is
++    /// deliberately repeated by ordinary entry; no speculative child is made.
++    fn prefetch_main_child(&mut self, child: &Position, depth: i32, ply: usize) {
++        if !self.tt_prefetch || policy::quiescence_handoff(depth, ply, self.config.maximum_depth) {
++            return;
++        }
++        if let Some(table) = &self.remembered {
++            let issued = table.prefetch_position(child);
++            #[cfg(test)]
++            if issued { self.tt_prefetch_test_calls += 1; }
++            #[cfg(not(test))]
++            let _ = issued;
++        }
++    }
++
+     pub fn run_iterations(
+         &mut self,
+         position: Position,
+@@ -1028,6 +1043,7 @@
+                 estimate.unwrap()
+             } else {
+                 let mut child = node.child(&self.evaluator.root, movement);
++                self.prefetch_main_child(&child.position, depth, p + 1);
+                 let inherited = child.retained;
+                 let predecessor = Predecessor {
+                     movement: Some(movement),
+@@ -1231,5 +1247,9 @@
+ mod first_main_tests;
+ 
+ #[cfg(test)]
++#[path = "ordinary/tt_prefetch_tests.rs"]
++mod tt_prefetch_tests;
++
++#[cfg(test)]
+ #[path = "ordinary/owner_inventory_tests.rs"]
+ mod owner_inventory_tests;
+--- /dev/null
++++ b/src/ordinary/tt_prefetch_tests.rs
+@@ -0,0 +1,153 @@
++//! Cold seam/actual recursive controls; no witness field exists in production.
++use super::*;
++use crate::position::NO_SQUARE;
++use crate::remembered::RememberedTable;
++use crate::types::Color;
++
++const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++const ISSUES: bool = cfg!(all(target_arch="x86_64", not(feature="branch-transactions")));
++
++fn legal(position: &Position, text: &str) -> Move {
++    let mut moves = MoveList::new();
++    movegen::generate_legal(position, &mut moves);
++    *moves.as_slice().iter().find(|movement| movement.to_string() == text).expect("fixture move must be native legal")
++}
++
++#[test]
++fn tt_prefetch_default_off_and_native_ordinary_gate_are_exact() {
++    let position = Position::from_fen(START).unwrap();
++    let child = position.played_unchecked(legal(&position, "e2e4"));
++    let mut search = Search::<true>::new(&position);
++    assert!(!search.tt_prefetch);
++    search.config.tts_bytes = 96;
++    search.ensure_table().unwrap();
++    search.prefetch_main_child(&child, 2, 2);
++    assert_eq!(search.tt_prefetch_test_calls, 0);
++    search.set_tt_prefetch(true);
++    for (depth, ply, maximum) in [(0,2,99),(-1,2,99),(1,63,99),(2,5,5),(2,6,5)] {
++        search.config.maximum_depth = maximum;
++        assert!(policy::quiescence_handoff(depth, ply, maximum));
++        search.prefetch_main_child(&child, depth, ply);
++    }
++    assert_eq!(search.tt_prefetch_test_calls, 0);
++    search.config.maximum_depth = 99;
++    search.prefetch_main_child(&child, 1, 62);
++    assert_eq!(search.tt_prefetch_test_calls, usize::from(ISSUES));
++    search.set_tt_prefetch(false);
++    search.prefetch_main_child(&child, 2, 2);
++    assert_eq!(search.tt_prefetch_test_calls, usize::from(ISSUES));
++    let mut no_table = Search::<true>::new(&position);
++    no_table.set_tt_prefetch(true);
++    no_table.prefetch_main_child(&child, 2, 2);
++    assert_eq!(no_table.tt_prefetch_test_calls, 0);
++}
++
++#[test]
++fn tt_prefetch_special_children_use_real_ep_castle_promotion_rights_and_group_identity() {
++    let castle = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
++    for (fen, text, ep, rights, side) in [
++        (START, "e2e4", NO_SQUARE, 15, Color::Black),
++        ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1", "e7e5", NO_SQUARE, 15, Color::White),
++        ("7k/8/8/8/3p4/8/4P3/7K w - - 0 1", "e2e4", 20, 0, Color::Black),
++        ("7k/8/8/3pP3/8/8/8/7K w - d6 0 1", "e5d6", NO_SQUARE, 0, Color::Black),
++        (castle, "e1g1", NO_SQUARE, 12, Color::Black),
++        (castle, "e1c1", NO_SQUARE, 12, Color::Black),
++        (castle, "a1a8", NO_SQUARE, 10, Color::Black),
++        ("7k/P7/8/8/8/8/8/7K w - - 0 1", "a7a8q", NO_SQUARE, 0, Color::Black),
++    ] {
++        let position = Position::from_fen(fen).unwrap();
++        let mut search = Search::<true>::new(&position);
++        search.config.tts_bytes = 65536;
++        search.ensure_table().unwrap();
++        search.set_tt_prefetch(true);
++        let node = Node::root(position, &search.evaluator.root);
++        let child = node.child(&search.evaluator.root, legal(&position, text));
++        assert_eq!((child.position.ep, child.position.rights, child.position.side), (ep, rights, side));
++        let rebuilt = child.position.recomputed_identity();
++        assert_eq!((child.position.primary, child.position.secondary), (rebuilt.primary, rebuilt.secondary));
++        let ep_code = if ep < 64 {10*(ep as u32/8)+ep as u32%8+1} else {0};
++        let flags = rights as u32 | if side == Color::White {16} else {0};
++        let key = rebuilt.primary ^ ((ep_code*256) | (flags*65536));
++        let table = search.remembered.as_ref().unwrap();
++        assert_eq!(table.group_for(&child.position), key as usize % table.group_count());
++        let before = table.tt_prefetch_test_state();
++        search.prefetch_main_child(&child.position, 2, 2);
++        assert_eq!(search.tt_prefetch_test_calls, usize::from(ISSUES));
++        assert_eq!(search.remembered.as_ref().unwrap().tt_prefetch_test_state(), before);
++        // Table replacement retains only the option, never an old slab address.
++        search.config.tts_bytes = 96;
++        search.ensure_table().unwrap();
++        assert!(search.tt_prefetch);
++        assert_eq!(search.remembered.as_ref().unwrap().group_count(), 2);
++        search.prefetch_main_child(&child.position, 2, 2);
++        assert_eq!(search.tt_prefetch_test_calls, 2*usize::from(ISSUES));
++    }
++}
++
++fn equal_state(a: &Search<true>, b: &Search<true>) {
++    assert_eq!(a.work(), b.work());
++    assert_eq!(a.stats, b.stats);
++    assert_eq!(a.evaluator.stats, b.evaluator.stats);
++    assert_eq!(a.learning.history, b.learning.history);
++    assert_eq!(a.learning.killers, b.learning.killers);
++    assert_eq!(a.learning.total, b.learning.total);
++    assert_eq!(a.pv, b.pv);
++    assert_eq!(a.pv_len, b.pv_len);
++    assert_eq!(a.extension_flags, b.extension_flags);
++    assert_eq!(a.remembered.as_ref().unwrap().tt_prefetch_test_state(), b.remembered.as_ref().unwrap().tt_prefetch_test_state());
++}
++
++#[test]
++fn tt_prefetch_actual_main_recursion_preserves_output_work_and_all_observed_state() {
++    let position = Position::from_fen(START).unwrap();
++    let mut off = Search::<true>::new(&position);
++    let mut on = Search::<true>::new(&position);
++    off.config.tts_bytes = 65536;
++    on.config.tts_bytes = 65536;
++    on.set_tt_prefetch(true);
++    let mut a_history = SearchHistory::new(&position);
++    let mut b_history = SearchHistory::new(&position);
++    let a = off.run_iterations(position, &mut a_history, 3, Limits::default()).unwrap();
++    let b = on.run_iterations(position, &mut b_history, 3, Limits::default()).unwrap();
++    assert_eq!((&a.initial_candidates,a.score,&a.pv,a.work,a.stats,a.evaluations),
++               (&b.initial_candidates,b.score,&b.pv,b.work,b.stats,b.evaluations));
++    assert_eq!(a_history.search_ply(), b_history.search_ply());
++    assert_eq!(a_history.search_ply(), 0);
++    equal_state(&off, &on);
++    assert_eq!(off.tt_prefetch_test_calls, 0);
++    if ISSUES {assert!(on.tt_prefetch_test_calls > 0);} else {assert_eq!(on.tt_prefetch_test_calls, 0);}
++    // An original explicit stop also preserves the owner and work boundary.
++    let a = off.run_iterations(position, &mut a_history, 3, Limits {nodes:Some(1)});
++    let b = on.run_iterations(position, &mut b_history, 3, Limits {nodes:Some(1)});
++    match (a, b) {
++        (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
++        _ => panic!("one-node control must stop both native searches"),
++    }
++    equal_state(&off, &on);
++}
++
++#[test]
++fn tt_prefetch_special_root_searches_preserve_on_off_result_and_state() {
++    for fen in [
++        "7k/8/8/8/3p4/8/4P3/7K w - - 0 1",
++        "7k/8/8/3pP3/8/8/8/7K w - d6 0 1",
++        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
++        "7k/P7/8/8/8/8/8/7K w - - 0 1",
++    ] {
++        let position = Position::from_fen(fen).unwrap();
++        let mut off = Search::<true>::new(&position);
++        let mut on = Search::<true>::new(&position);
++        off.config.tts_bytes = 65536;
++        on.config.tts_bytes = 65536;
++        on.set_tt_prefetch(true);
++        let mut a_history = SearchHistory::new(&position);
++        let mut b_history = SearchHistory::new(&position);
++        let a = off.run_iterations(position, &mut a_history, 2, Limits::default()).unwrap();
++        let b = on.run_iterations(position, &mut b_history, 2, Limits::default()).unwrap();
++        assert_eq!((&a.initial_candidates,a.score,&a.pv,a.work,a.stats,a.evaluations),
++                   (&b.initial_candidates,b.score,&b.pv,b.work,b.stats,b.evaluations));
++        assert_eq!(a_history.search_ply(), 0);
++        assert_eq!(b_history.search_ply(), 0);
++        equal_state(&off, &on);
++    }
++}
+--- a/src/remembered.rs
++++ b/src/remembered.rs
+@@ -60,7 +60,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Default)]
+-#[cfg_attr(feature = "branch-transactions", derive(Debug, PartialEq, Eq))]
++#[cfg_attr(any(test, feature = "branch-transactions"), derive(Debug, PartialEq, Eq))]
+ #[repr(C)]
+ struct Record {
+     identity: u32,
+@@ -140,7 +140,7 @@
+ }
+ 
+ #[derive(Clone, Copy, Default)]
+-#[cfg_attr(feature = "branch-transactions", derive(Debug, PartialEq, Eq))]
++#[cfg_attr(any(test, feature = "branch-transactions"), derive(Debug, PartialEq, Eq))]
+ #[repr(C)]
+ struct Group {
+     records: [Record; 4],
+@@ -201,6 +201,42 @@
+             | if position.side == Color::White { 16 } else { 0 };
+         let key = position.primary ^ ((ep * 256) | (flags * 65536));
+         key as usize % self.groups.len()
++    }
++
++    // Byte offsets only: no raw table address is returned or stored anywhere.
++    fn prefetch_offsets(&self, group: usize) -> Option<[usize; 2]> {
++        if group >= self.groups.len() { return None; }
++        let first = group.checked_mul(std::mem::size_of::<Group>())?;
++        Some([first, first.checked_add(std::mem::size_of::<Group>() - 1)?])
++    }
++
++    /// Owner-only read hints for the actual child group, never a logical load.
++    /// The temporary shared borrow ends before recursive mutable TT access.
++    pub(crate) fn prefetch_position(&self, position: &Position) -> bool {
++        #[cfg(all(target_arch = "x86_64", not(feature = "branch-transactions")))]
++        {
++            let group = self.group_for(position);
++            let Some([first, last]) = self.prefetch_offsets(group) else { return false; };
++            let base = self.groups.as_ptr().cast::<u8>();
++            // SAFETY: the live Vec owns groups.len() initialized 48-byte groups.
++            // Both offsets are inside the selected group. No reference/load is
++            // made from either address, and neither address escapes this call.
++            // x86-64's baseline includes SSE. These are read-prefetch hints, not
++            // prefetch-for-write, synchronization, or a table-value observation.
++            unsafe {
++                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
++                _mm_prefetch::<_MM_HINT_T0>(base.add(first).cast::<i8>());
++                _mm_prefetch::<_MM_HINT_T0>(base.add(last).cast::<i8>());
++            }
++            true
++        }
++        #[cfg(any(not(target_arch = "x86_64"), feature = "branch-transactions"))]
++        { let _ = position; false }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn tt_prefetch_test_state(&self) -> impl PartialEq + std::fmt::Debug {
++        (self.generation, self.groups.iter().map(|g| g.records).collect::<Vec<_>>())
+     }
+ 
+     pub fn store(&mut self, store: Store) {
+@@ -302,6 +338,28 @@
+         candidate -= 2;
+     }
+     Some(2)
++}
++
++#[cfg(test)]
++mod tt_prefetch_tests {
++    use super::*;
++
++    #[test]
++    fn tt_prefetch_offsets_cover_only_live_group_endpoints_and_never_mutate_records() {
++        let mut table = RememberedTable::with_groups(3);
++        for index in 0..3 {
++            assert_eq!(table.prefetch_offsets(index), Some([48*index, 48*index+47]));
++            table.store(Store { query: Query { group:index, identity:index as u32+7,
++                ply:1, target:4, lower:-10, upper:10 }, score:5, move_hint:None,
++                quiet_mate_checked:false, mark_depth:true });
++        }
++        assert_eq!(table.prefetch_offsets(3), None);
++        assert_eq!(table.prefetch_offsets(usize::MAX), None);
++        let saved = table.tt_prefetch_test_state();
++        let position = Position::from_fen("7k/8/8/8/8/8/8/7K w - - 0 1").unwrap();
++        assert_eq!(table.prefetch_position(&position), cfg!(all(target_arch="x86_64", not(feature="branch-transactions"))));
++        assert_eq!(table.tt_prefetch_test_state(), saved);
++    }
+ }
+ 
+ fn is_prime(value: usize) -> bool {
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -14,6 +14,35 @@
+ use crate::work_clock::Ledger;
+ 
+ pub const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++
++#[cfg(test)]
++mod tt_prefetch_tests {
++    use super::*;
++
++    #[test]
++    fn tt_prefetch_session_default_host_roundtrip_and_active_rejection() {
++        let mut session = Session::<false>::default();
++        assert!(!session.search.as_ref().unwrap().tt_prefetch);
++        session.set_tt_prefetch(true).unwrap();
++        for line in ["level 0 5 0", "time 18100", "cm_parm rnd=0 md=3 tts=65536"] {
++            assert!(matches!(session.idle(line).unwrap(), Action::Reply(_)));
++        }
++        let before = session.position();
++        let (result, _) = session.go_live(crate::host::NoHost, 0, Limits {nodes:Some(1)}, 3, false);
++        assert!(result.is_err());
++        assert!(session.search.as_ref().unwrap().tt_prefetch);
++        assert!(session.search.as_ref().unwrap().remembered.is_some());
++        assert!(session.search.as_ref().unwrap().work().charged_search_units > 0);
++        assert_eq!(session.position(), before);
++        assert_eq!(session.game_ply(), 0);
++        let held = session.search.take();
++        assert!(session.set_tt_prefetch(false).is_err());
++        session.search = held;
++        assert!(session.search.as_ref().unwrap().tt_prefetch);
++        session.set_tt_prefetch(false).unwrap();
++        assert!(!session.search.as_ref().unwrap().tt_prefetch);
++    }
++}
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum GameResult {
+@@ -148,6 +177,13 @@
+ 
+     pub fn set_q_owner_local_inventory(&mut self, enabled: bool) -> Result<(), String> {
+         self.search.as_mut().ok_or("search is currently active")?.evaluator.set_q_owner_local_inventory(enabled)
++    }
++
++    /// Private wire-research switch; all default sessions leave it disabled.
++    #[doc(hidden)]
++    pub fn set_tt_prefetch(&mut self, enabled: bool) -> Result<(), String> {
++        self.search.as_mut().ok_or("search is currently active")?.set_tt_prefetch(enabled);
++        Ok(())
+     }
+ 
+     pub fn requested_threads(&self) -> Result<usize, String> {
