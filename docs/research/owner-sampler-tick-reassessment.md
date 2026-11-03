@@ -62,5 +62,11 @@ Fourteen overruns are confined to intentional masking tests and never weight PCs
 negative sleep/I/O, actual owner/creator/recipient, mapping, recursion, pending
 notification/EINTR and gross contemporaneous overhead checks pass. All processes
 exit and H8 affinity is restored before release. This admits the coarse C route
-only. A single existing Rust smoke at10ms is now being prepared source-only;
-Rust runtime compatibility and unchanged-Rook attribution remain unadmitted.
+only. The subsequent [single retained Rust smoke](../../experiments/multicore-feasibility/owner-sampler-10ms-rust-smoke/report.md)
+passes in0.439/60s:29 samples,28 in the main ELF, zero overruns/errors and normal
+exit. Owner/helper alternate stacks are distinct8192-byte allocations on CPU14;
+all3 recorded PID/TIDs exit and H8 is restored. This covers the existing
+panic=abort Rust runtime's initialization and normal teardown, not unwinding,
+stack overflow, profiling accuracy or exact-engine compatibility. Prepare a
+separate fixed six-life unchanged-Rook observation next, without an engine
+rebuild or automatic execution. No Rook sample has yet been collected.

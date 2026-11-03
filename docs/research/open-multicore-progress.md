@@ -61,8 +61,14 @@ A [slower synthetic owner-sampler control](../../experiments/multicore-feasibili
 now passes at10ms on existing binaries:100 samples in each busy phase, zero
 nonblocked overruns, all cadence/targeting/negative/gross-overhead checks pass
 in7.184/60s. The original1ms gate remains failed; C admission is not Rust or
-engine profiling admission. Prepare one existing Rust smoke separately before
-using this route for attribution of the unchanged retained image.
+engine profiling admission. The [single existing Rust smoke](../../experiments/multicore-feasibility/owner-sampler-10ms-rust-smoke/report.md)
+then passes in0.439/60s with29 clean samples/zero overruns and verified normal
+alternate-stack/runtime teardown. This remains a finite panic=abort compatibility
+check. Source-only preparation now targets one unloaded/armed pair on each of
+original35/08/43 with exact4c6 mode4. Only the real native exec may preload the
+collector; supervisors remain unloaded. Whole-lifetime owner attribution includes
+startup/shutdown and cannot directly price useful overlap or a critical path.
+No engine sampling, source change or new performance result has run yet.
 
 Earlier checkpoints below preserve their own chronology and evidence.
 
