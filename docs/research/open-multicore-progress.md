@@ -46,10 +46,16 @@ passes12 focused controls, one generic build and saved factory/hit/miss review.
 Its64 exact-plane entries preserve original demand/charges and observed/public
 exclusions. Actual lowering adds a10,752-byte cold allocation, double128-byte
 hit copy and outlined-helper costs; these are costs to measure, not a gain claim.
-One [fixed generic screen](../../experiments/multicore-feasibility/demanded-influence-cache-screen/plan.md)
-is selected: old/OFF/ON at1 and4 threads, original35/08/43, balanced six measured
-rotations plus warmups/idle. No rebuild, PGO, source adoption or qualification
-follows. The early TT hint remains unbuilt.
+The [fixed generic screen](../../experiments/multicore-feasibility/demanded-influence-cache-screen/report.md)
+passes132 lives/1470posts, all63 availability guards and independent terminal
+checks within449.982/900s. On original35/08/43, six balanced measured rotations
+show cacheON/OFF search medians +0.259% at1 and +1.203% at4; all three cases
+lose at both budgets. OFF/old drift is +0.234%/+0.188%; completeON/old is
++0.493%/+1.393%. No causal subtraction or hit-count claim follows. All6 idle
+probes show0 ticks. Park this exact cache unchanged, without PGO or adoption;
+this is not a universal rejection of demand caching. The earlier TT hint has
+been mechanically rebased onto paired76 with the exact same four-file delta;
+it remains unbuilt and untested on that base.
 
 Earlier checkpoints below preserve their own chronology and evidence.
 
