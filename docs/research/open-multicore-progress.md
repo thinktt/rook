@@ -41,11 +41,15 @@ unchanged. Default1/cap4, worker/cache authority and runtime options are unchang
 No new build/test/engine or release action ran. A fresh canonical build is a new
 artifact; preserved75-source and serial profiles must not be substituted.
 
-A separate [demand-only map-cache prototype](../../experiments/multicore-feasibility/demanded-influence-cache/parent-source-review.md)
-is source-ready on paired76 with64 exact-plane entries;7 default controls and2
-feature-clamp executions are drafts only. It preserves original demand/charges
-and explicitly excludes observed Q support. No build, timing or adoption is
-selected by that source checkpoint. The early TT hint remains unbuilt too.
+A separate [demand-only map-cache admission](../../experiments/multicore-feasibility/demanded-influence-cache-admission/report.md)
+passes12 focused controls, one generic build and saved factory/hit/miss review.
+Its64 exact-plane entries preserve original demand/charges and observed/public
+exclusions. Actual lowering adds a10,752-byte cold allocation, double128-byte
+hit copy and outlined-helper costs; these are costs to measure, not a gain claim.
+One [fixed generic screen](../../experiments/multicore-feasibility/demanded-influence-cache-screen/plan.md)
+is selected: old/OFF/ON at1 and4 threads, original35/08/43, balanced six measured
+rotations plus warmups/idle. No rebuild, PGO, source adoption or qualification
+follows. The early TT hint remains unbuilt.
 
 Earlier checkpoints below preserve their own chronology and evidence.
 
