@@ -6,7 +6,18 @@ Default execution remains one thread; opt-in thread budgets are capped at four
 and by permitted affinity. The measured four-thread configuration enables both
 inventory hooks and TT prefetch. No new build occurred during integration.
 
-The checked research artifacts remain:
+The latest isolated research performance image is paired Influence
+`4c6bea277a53f46c7f1e9ef6fa152c989932a6df7f6ee51951fe763aa7865dd0`
+at `/home/legolas/rook2-experiments/paired-influence-own-pgo-20261103-01/rook2-pgo`,
+with own profile `d5eb63bb0fd5ca562469b25661ce54888934d3be60aa582925012bd0c07851db`.
+Its [recipe and full54 evidence](../experiments/multicore-feasibility/paired-influence-own-pgo/report.md)
+bind source76,216 joint1–4 training lives, one canonical merge, one actual equal
+independent remerge and the use build. This worktree remains source75; neither
+default Cargo nor the serial release builder selects or reproduces the paired
+artifact. Its exact-image local behavioral continuation is being prepared; older
+qualification does not transfer to it. Do not combine its profile with source75.
+
+The previous behavior-checked research artifacts remain:
 
 | Item | Exact identity and location |
 |---|---|
@@ -18,7 +29,7 @@ The [own-PGO recipe and receipt](../experiments/multicore-feasibility/full-cache
 bind joint eight-mode432-life training, actual independent profile remerge,
 source and compiler flags. Default Cargo or release-builder invocations do not
 select or reproduce450e automatically. A canonical-path build is a new artifact
-requiring its own identity and validation. Preserve450e/eedd and the faster CCC
+requiring its own identity and validation. Preserve450e/eedd and the previous CCC
 three-thread option separately. The [behavior report](../experiments/multicore-feasibility/full-cache-peer-four-behavior/report.md)
 distinguishes exactmode4 regular12 from the separate default1 mandatory companion;
 external acceptance and production/performance qualification remain open.

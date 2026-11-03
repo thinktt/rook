@@ -4,7 +4,35 @@ Updated 2026-11-03, imp2. Continuing under the
 [mission](../deterministic-multicore-mission.md); this is a progress assessment,
 not research closure or release approval.
 
-The latest [BMI1 own-PGO/full54 result](../../experiments/multicore-feasibility/bmi1-influence-direct-own-pgo/report.md)
+The latest [paired Influence own-PGO/full54 result](../../experiments/multicore-feasibility/paired-influence-own-pgo/report.md)
+supports retaining exact4c6bea27/profiled5eb63bb as the provisional research
+performance leader. Matching1–4 search sums improve2.330/2.272/2.907/2.999%,
+with53/52/52/51 of54 cases lower. New1/2/3/4 total66.775200/62.470375/
+56.020238/54.655357s; acceptedserial is67.647064s,450e4 is56.345021s and
+CCC3 is57.280853s in this window. New4 uses218.606150 CPU seconds:
+19.205% less search wall than accepted serial for3.228x CPU, and4.584%
+less wall than CCC3 for27.202% more CPU. Against its own new1, new4 saves
+18.150% wall for3.270x CPU. The one-thread calculation also improves;
+this is not solely a gain from parallel execution.
+
+All216 training,540 comparison and10 idle lives, actual equal remerge and
+six pipeline stages pass. Independent terminal audit ends1796.264s into the
+original3000s window; all208 per-life and4 aggregate availability guards pass,
+and all10 idle probes record0 CPU ticks. Root independently recomputed all10
+54-case sums and verified terminal bindings/cleanup. Single observations and
+whole-native CPU versus search-wall boundaries remain explicit. No new full12,
+mandatory, external gate, source adoption or release acceptance follows from this
+performance result. Source76 remains isolated; the integrated worktree stays75.
+
+Next selected work is exact-image local behavioral preparation using the existing
+recipe: a fresh same-source default1 diagnostic mandatory pass/library complement,
+short1/3/4 and mode4 regular12 with same-image continuity. Reuse prior component
+evidence as such, without relabeling it as fresh-image execution. No new ordinary
+build, training or timing repeat; native work is stopped during preparation.
+
+Earlier checkpoints below preserve their own chronology and evidence.
+
+The earlier [BMI1 own-PGO/full54 result](../../experiments/multicore-feasibility/bmi1-influence-direct-own-pgo/report.md)
 passes982 lives/audits. Matching BMI/generic search sums change+0.084% at1,
 +0.015% at3 and−0.116% at4. Complete BMI4 is56.131170s versus56.202591s for450e4
 in this window,−0.127% with36/54 cases lower. Preserve exactaf96/profile73b0
@@ -15,11 +43,11 @@ passes six controls, one generic build and actual callee/table/ABI review, with
 no added copy layer. Its [matched64-life generic screen](../../experiments/multicore-feasibility/paired-influence-screen/report.md)
 improves summed three-case search medians1.625% at1/2.539% at4; all3 case medians
 are lower,35/43 ranges separate and08 overlaps. All64 lives/700posts and30 CPU
-guards pass. Next is unchanged paired own-PGO/full54 preparation, with no broader
-speed or qualification claim. The early TT hint remains source-ready and demanded
+guards pass. Its subsequent full54 result is described above, with qualification
+still separate. The early TT hint remains source-ready and demanded
 map caching is a lower-priority reserve.
 
-The latest four-thread option is exact450e0bc5/profileeedd051f: the demanded
+The previous behavior-checked four-thread option is exact450e0bc5/profileeedd051f: the demanded
 pawn/cache helper joins the two original color helpers. Its
 [exact-image repeat](../../experiments/multicore-feasibility/full-cache-peer-four-repeat/report.md)
 passes324 lives, with pooled1.593% lower search wall than preserved CCC3 and

@@ -6,7 +6,21 @@ imp2-lead as a selective architectural adviser. The
 exact retained artifacts and restart obligations. Accepted main/release remains
 separate from this research branch.
 
-**New four-thread option, provisional.** Exact `450e0bc5`/profile `eedd051f`
+**Latest research performance leader, provisional.** Paired-ray Influence
+`4c6bea27`/own profile `d5eb63bb` improves the matched 54-case search sum in
+all four thread modes. Its
+[own-PGO comparison](experiments/multicore-feasibility/paired-influence-own-pgo/report.md)
+measured **66.775200 / 62.470375 / 56.020238 / 54.655357s** at one through
+four threads, respectively: **2.330 / 2.272 / 2.907 / 2.999% lower** than
+the corresponding450e modes. Four-thread CPU fell to218.606150s; its search
+time is19.205% below accepted serial at3.228x total CPU. New one-thread mode
+is1.289% below accepted serial in this window. Each cell has one observation;
+these are descriptive gains, not universal bounds or qualification. All766
+training/comparison/idle lives and saved audits passed. The isolated76-input
+source is not adopted here; its exact-image local behavioral continuation is
+being prepared. Established450e/CCC artifacts and their evidence remain intact.
+
+**Previous four-thread option, behavior checked.** Exact `450e0bc5`/profile `eedd051f`
 uses two color helpers and one authoritative pawn/cache helper. Its
 [own-PGO/full54 comparison](experiments/multicore-feasibility/full-cache-peer-four-own-pgo/report.md)
 measured **56.227002s versus57.159565s** for preserved CCC at three threads:
@@ -54,7 +68,8 @@ passes six numerical controls, a generic build and emitted-code review; no added
 copy layer blocks the mechanism. Its [matched64-life generic screen](experiments/multicore-feasibility/paired-influence-screen/report.md)
 reduces summed three-case search medians1.625% at1 thread and2.539% at4, with
 matching CPU reductions. All three medians improve;35/43 ranges separate and08
-overlaps. An unchanged-source own-PGO/full54 comparison is being prepared.
+overlaps. The subsequent own-PGO/full54 result above supports retaining the
+paired image as the new performance leader; behavioral qualification is separate.
 The established450e/CCC options remain preserved; no adoption follows yet.
 
 **This worktree is the deterministic multicore research branch.** The retained
