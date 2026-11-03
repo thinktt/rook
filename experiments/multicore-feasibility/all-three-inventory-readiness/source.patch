@@ -1,0 +1,95 @@
+--- a/src/cache_peer_worker.rs
++++ b/src/cache_peer_worker.rs
+@@ -529,8 +529,8 @@
+         Ok(())
+     }
+ 
+-    /// Scheduling hint only. Does not claim Flight, acquire scalar outputs,
+-    /// retire input, or acknowledge either reader. complete remains authority.
++    /// All-three scheduling hint only. Does not claim Flight, acquire scalar
++    /// outputs, retire input, or acknowledge any reader. complete remains authority.
+     pub(crate) fn is_complete_now(&self, token: DispatchToken) -> Result<bool, String> {
+         #[cfg(test)]
+         READINESS_PROBES.with(|value| value.set(value.get() + 1));
+@@ -543,11 +543,11 @@
+             if !ready { return Ok(false); }
+             loop {
+                 if terminal(&self.shared) { return Err(self.failure()); }
+-                if both_done(&self.shared, token.generation) { return Ok(true); }
++                if all_done(&self.shared, token.generation) { return Ok(true); }
+                 spin_loop();
+             }
+         }
+-        Ok(both_done(&self.shared, token.generation))
++        Ok(all_done(&self.shared, token.generation))
+     }
+ 
+     pub(crate) fn complete(&mut self) -> Result<(ActivityShelter, PawnOutput), String> {
+--- a/src/cache_peer_worker/cache_peer_tests.rs
++++ b/src/cache_peer_worker/cache_peer_tests.rs
+@@ -63,13 +63,13 @@
+ }
+ 
+ #[test]
+-fn cache_peer_color_hint_cannot_retire_pending_pawn_or_reuse_packet() {
++fn cache_peer_all_three_hint_cannot_retire_pending_pawn_or_reuse_packet() {
+     let mut w = worker();
+     block(&w.shared.tests.in_input[2]);
+     let token = dispatch(&mut w);
+     entered(&w.shared,&w.shared.tests.in_input[2]);
+     while !both_done(&w.shared,token.generation) { thread::yield_now(); }
+-    assert!(w.is_complete_now(token).unwrap());
++    assert!(!w.is_complete_now(token).unwrap());
+     assert!(!all_done(&w.shared,token.generation));
+     let shared = Arc::clone(&w.shared);
+     let (tx,rx) = mpsc::channel();
+@@ -84,7 +84,8 @@
+     dispatch(&mut w);
+     assert!(w.complete().unwrap().1.reused);
+     w.shutdown().unwrap();
+-    assert!(w.take_joined_cache().is_some());
++    let (p,m,_) = fixture();
++    assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
+ }
+ 
+ #[test]
+@@ -163,3 +164,28 @@
+     assert!(w.threads.iter().all(Option::is_none));
+     assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
+ }
++
++#[test]
++fn cache_peer_all_three_hint_validates_real_current_stale_and_terminal_epochs() {
++    let mut w = worker();
++    let first = dispatch(&mut w);
++    settled(&w.shared,first.generation);
++    assert!(w.is_complete_now(first).unwrap());
++    assert!(matches!(w.owner.flight,Flight::Published(_)));
++    assert!(!with_forced_readiness(false, || w.is_complete_now(first)).unwrap());
++    assert!(with_forced_readiness(true, || w.is_complete_now(first)).unwrap());
++    assert!(!w.complete().unwrap().1.reused);
++    let current = dispatch(&mut w);
++    settled(&w.shared,current.generation);
++    assert!(w.is_complete_now(current).unwrap());
++    assert!(w.is_complete_now(first).is_err());
++    assert!(w.is_complete_now(DispatchToken { generation: 0, sampled: false }).is_err());
++    assert!(w.complete().unwrap().1.reused);
++    w.shutdown().unwrap();
++    assert!(w.is_complete_now(current).is_err());
++    for ready in [false,true] {
++        assert!(with_forced_readiness(ready, || w.is_complete_now(current)).is_err());
++    }
++    let (p,m,_) = fixture();
++    assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
++}
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -995,7 +995,7 @@
+             let patterns = positional_terms::patterns(position);
+             let squares = self.root.square_balance_from(position, node.retained.nonking_squares);
+             worker.owner_ready(token)?;
+-            // FROZEN policy: color pair only, even while pawn remains pending.
++            // FROZEN policy: all-three readiness, including pawn; complete still joins.
+             if HOOK && prepare_enabled && coherent && !worker.is_complete_now(token)? { inventory(position); }
+             let (chain, pawn) = worker.complete()?;
+             Ok::<_, String>(FullPrefix {
