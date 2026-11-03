@@ -36,6 +36,18 @@ This does not repair gprofng. Its separate zero-period warning/zero-sample contr
 cannot be explained or admitted by the250Hz observation alone. No PMU permission,
 host setting, installed software or global security configuration was changed.
 
+A follow-up source/artifact read found that the old46,184-byte control-pie and
+50,664-byte sampler library already accept a10,000us request without rebuilding.
+Their saved hashes are6345d15c6cccd7c495e2066adf50dbe0757b4f8282c8059306294d380c102c25
+and ad7dd6817f1d1c1b260684906eecff59df5f41a802370bf5995cc73536925786.
+The existing analyzer's hard floors are rate-specific:200 busy samples cannot
+fit a1s/10ms phase, and10 recursive samples is a boundary-sensitive minimum for
+100ms/10ms. A separate prospective policy could use80/8 while preserving all
+targeting, readback, loss and expiration-accounting rules and reporting actual
+gaps (8/12ms is compatible with the hypothesis). This is not a new pass or a
+revision of1ms evidence. One armed life could admit delivery only; fresh overhead
+would need a contemporaneous control. Rust and engine attribution stay unselected.
+
 Evidence: running-kernel configuration at
 [/boot/config-6.12.107+deb13-cloud-amd64](/boot/config-6.12.107+deb13-cloud-amd64),
 the [collector/control setup](../../experiments/multicore-feasibility/owner-sampler/plan.md),
