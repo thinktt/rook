@@ -1,0 +1,305 @@
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -532,6 +532,22 @@
+         }
+     }
+ 
++    /// Move the one existing MAIN hint before the same actual constructor only
++    /// when its complete group address is exact. OFF/handoff/coherence gates
++    /// precede prediction; all other entries keep the post-child fallback.
++    fn prefetch_main_child_early(&mut self, parent: &Position, movement: Move,
++        depth: i32, ply: usize, coherent: bool) -> bool {
++        if !self.tt_prefetch || policy::quiescence_handoff(depth, ply, self.config.maximum_depth)
++            || !coherent { return false; }
++        if let Some(table) = &self.remembered {
++            let issued = table.prefetch_quiet_child(parent, movement);
++            #[cfg(test)]
++            if issued { self.tt_prefetch_test_calls += 1; }
++            return issued;
++        }
++        false
++    }
++
+     pub fn run_iterations(
+         &mut self,
+         position: Position,
+@@ -1042,8 +1058,10 @@
+                 }
+                 estimate.unwrap()
+             } else {
++                let early_hint = self.prefetch_main_child_early(
++                    &position, movement, depth, p + 1, coherent_geometry);
+                 let mut child = node.child(&self.evaluator.root, movement);
+-                self.prefetch_main_child(&child.position, depth, p + 1);
++                if !early_hint { self.prefetch_main_child(&child.position, depth, p + 1); }
+                 let inherited = child.retained;
+                 let predecessor = Predecessor {
+                     movement: Some(movement),
+--- a/src/ordinary/tt_prefetch_tests.rs
++++ b/src/ordinary/tt_prefetch_tests.rs
+@@ -151,3 +151,157 @@
+         equal_state(&off, &on);
+     }
+ }
++
++#[test]
++fn tt_prefetch_early_quiet_group_matches_actual_legal_child_for_both_sides_and_real_group_counts() {
++    let mut seen = [[false; 4]; 2];
++    for fen in [
++        START,
++        "r3k2r/ppp2ppp/2npbn2/3qp3/3PP3/2N1BN2/PPP2PPP/R2Q1RK1 w kq - 0 10",
++        "r3k2r/ppp2ppp/2npbn2/3qp3/3PP3/2N1BN2/PPP2PPP/R2Q1RK1 b kq - 0 10",
++    ] {
++        let position = Position::from_fen(fen).unwrap();position.validate().unwrap();
++        let search = Search::<true>::new(&position);
++        let node = Node::root(position, &search.evaluator.root);
++        let mut moves = MoveList::new();movegen::generate_legal(&position, &mut moves);
++        for &movement in moves.as_slice() {
++            let mover = position.board[movement.from().0 as usize];
++            let admitted = movement.kind() == MoveKind::Ordinary
++                && position.board[movement.to().0 as usize].is_empty()
++                && matches!(mover.kind(), PieceKind::Knight | PieceKind::Bishop | PieceKind::Rook | PieceKind::Queen);
++            if admitted {seen[mover.color().index()][mover.kind().index()-1] = true;}
++            let child = node.child(&search.evaluator.root, movement);
++            assert_eq!(child.position.recomputed_identity().primary, child.position.primary);
++            for count in [1, 2, 3, 7, 31, 1365] {
++                let table = RememberedTable::with_groups(count);
++                assert_eq!(table.group_for_quiet_child(&position, movement),
++                    if admitted {Some(table.group_for(&child.position))} else {None}, "{fen} {movement} groups={count}");
++            }
++        }
++        assert_eq!(node.position, position);
++    }
++    assert_eq!(seen, [[true; 4]; 2]);
++}
++
++#[test]
++fn tt_prefetch_early_quiet_group_expires_ep_and_applies_both_rights_masks() {
++    for (fen, text, rights) in [
++        ("7k/8/8/3pP3/8/8/8/1N5K w - d6 255 1", "b1c3", 0),
++        ("1n5k/8/8/8/3Pp3/8/8/7K b - d3 255 1", "b8c6", 0),
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "a1a2", 14),
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "h1h2", 13),
++        ("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1", "a8a7", 11),
++        ("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1", "h8h7", 7),
++    ] {
++        let position = Position::from_fen(fen).unwrap();position.validate().unwrap();
++        let movement = legal(&position, text);
++        let child = position.played_unchecked(movement);
++        assert_eq!((child.ep, child.rights), (NO_SQUARE, rights));
++        if position.halfmove == 255 {assert_eq!(child.halfmove, 0);}
++        for count in [2, 3, 7, 31, 1365] {
++            let table = RememberedTable::with_groups(count);
++            assert_eq!(table.group_for_quiet_child(&position, movement), Some(table.group_for(&child)));
++        }
++    }
++    // Constructed rule-trailer arithmetic controls: live legal ancestry cannot
++    // retain these rights after a home square becomes empty. Do not widen the
++    // runtime coherent gate. Both from AND to masks must still be literal when
++    // predicting the native unchecked transition; mover kind alone is not enough.
++    for (fen, from, to, removed) in [
++        ("3k4/8/8/8/8/1N6/8/3K4 w - - 0 1", "b3", "a1", 1),
++        ("3k4/8/8/8/8/8/2N5/3K4 w - - 0 1", "c2", "e1", 3),
++        ("3k4/8/8/8/8/8/5N2/3K4 w - - 0 1", "f2", "h1", 2),
++        ("3k4/8/1N6/8/8/8/8/3K4 w - - 0 1", "b6", "a8", 4),
++        ("3k4/2N5/8/8/8/8/8/3K4 w - - 0 1", "c7", "e8", 12),
++        ("3k4/5N2/8/8/8/8/8/3K4 w - - 0 1", "f7", "h8", 8),
++    ] {
++        let mut position = Position::from_fen(fen).unwrap();position.rights = 15;
++        let movement = Move::new(crate::types::Square::parse(from).unwrap(), crate::types::Square::parse(to).unwrap(), MoveKind::Ordinary);
++        let child = position.played_unchecked(movement);
++        assert_eq!(child.rights, 15 & !removed);
++        for count in [3, 7, 31, 1365] {
++            let table = RememberedTable::with_groups(count);
++            assert_eq!(table.group_for_quiet_child(&position, movement), Some(table.group_for(&child)));
++        }
++    }
++}
++
++#[test]
++fn tt_prefetch_early_quiet_admission_and_pre_prediction_gates_are_exact() {
++    let position = Position::from_fen(START).unwrap();
++    let movement = legal(&position, "b1c3");
++    let mut search = Search::<true>::new(&position);
++    search.config.tts_bytes = 96;search.ensure_table().unwrap();
++    // Invalid move tag would panic if prediction inspected it. These cold seam
++    // calls prove OFF, handoff, incoherent and missing-table gates precede it.
++    let uninspectable = Move(u16::MAX);
++    assert!(!search.prefetch_main_child_early(&position, uninspectable, 2, 2, true));
++    search.set_tt_prefetch(true);
++    for (depth, ply, maximum) in [(0,2,99),(-1,2,99),(1,63,99),(2,5,5),(2,6,5)] {
++        search.config.maximum_depth = maximum;
++        assert!(!search.prefetch_main_child_early(&position, uninspectable, depth, ply, true));
++    }
++    search.config.maximum_depth = 99;
++    assert!(!search.prefetch_main_child_early(&position, uninspectable, 2, 2, false));
++    let mut missing = Search::<true>::new(&position);missing.set_tt_prefetch(true);
++    assert!(!missing.prefetch_main_child_early(&position, uninspectable, 2, 2, true));
++    #[cfg(any(not(target_arch="x86_64"), feature="branch-transactions"))]
++    assert!(!search.prefetch_main_child_early(&position, uninspectable, 2, 2, true));
++    assert_eq!(search.tt_prefetch_test_calls, 0);
++    assert_eq!(search.prefetch_main_child_early(&position, movement, 2, 2, true), ISSUES);
++    assert_eq!(search.tt_prefetch_test_calls, usize::from(ISSUES));
++    for (fen, text) in [
++        (START, "e2e4"),
++        ("7k/8/8/8/8/8/8/7K w - - 0 1", "h1g1"),
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "a1a8"),
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1g1"),
++        ("7k/P7/8/8/8/8/8/7K w - - 0 1", "a7a8q"),
++        ("7k/8/8/3pP3/8/8/8/7K w - d6 0 1", "e5d6"),
++    ] {
++        let parent = Position::from_fen(fen).unwrap();
++        assert_eq!(search.remembered.as_ref().unwrap().group_for_quiet_child(&parent, legal(&parent, text)), None);
++    }
++    let wrong_side = Move::new(crate::types::Square::parse("b8").unwrap(), crate::types::Square::parse("c6").unwrap(), MoveKind::Ordinary);
++    let empty = Move::new(crate::types::Square::parse("a3").unwrap(), crate::types::Square::parse("a4").unwrap(), MoveKind::Ordinary);
++    let table = search.remembered.as_ref().unwrap();
++    assert_eq!(table.group_for_quiet_child(&position, wrong_side), None);
++    assert_eq!(table.group_for_quiet_child(&position, empty), None);
++}
++
++#[test]
++fn tt_prefetch_early_or_late_issues_once_and_preserves_actual_child_and_table() {
++    for (fen, text, coherent, early_admitted) in [
++        (START, "b1c3", true, true),
++        (START, "b1c3", false, false),
++        (START, "e2e4", true, false),
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "a1a2", true, true),
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "a1a8", true, false),
++        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1g1", true, false),
++        ("7k/8/8/3pP3/8/8/8/7K w - d6 0 1", "e5d6", true, false),
++        ("7k/P7/8/8/8/8/8/7K w - - 0 1", "a7a8q", true, false),
++    ] {
++        let position = Position::from_fen(fen).unwrap();let movement = legal(&position, text);
++        let mut early = Search::<true>::new(&position);let mut late = Search::<true>::new(&position);
++        for search in [&mut early, &mut late] {search.config.tts_bytes=65536;search.ensure_table().unwrap();search.set_tt_prefetch(true);}
++        let node = Node::root(position, &early.evaluator.root);
++        let expected = node.child(&late.evaluator.root, movement);
++        late.prefetch_main_child(&expected.position, 2, 2);
++        let issued = early.prefetch_main_child_early(&position, movement, 2, 2, coherent);
++        assert_eq!(issued, ISSUES && early_admitted);
++        let child = node.child(&early.evaluator.root, movement);
++        if !issued {early.prefetch_main_child(&child.position, 2, 2);}
++        assert_eq!(child, expected);
++        assert_eq!(node.position, position);
++        assert_eq!(early.tt_prefetch_test_calls, usize::from(ISSUES));
++        assert_eq!(early.tt_prefetch_test_calls, late.tt_prefetch_test_calls);
++        equal_state(&early, &late);
++        // A replacement table supplies both the new modulus and live address.
++        early.config.tts_bytes=96;early.ensure_table().unwrap();
++        assert_eq!(early.remembered.as_ref().unwrap().group_count(), 2);
++        let before = early.remembered.as_ref().unwrap().tt_prefetch_test_state();
++        let issued = early.prefetch_main_child_early(&position, movement, 2, 2, coherent);
++        if !issued {early.prefetch_main_child(&child.position, 2, 2);}
++        assert_eq!(early.tt_prefetch_test_calls, 2*usize::from(ISSUES));
++        assert_eq!(early.remembered.as_ref().unwrap().tt_prefetch_test_state(), before);
++    }
++}
+--- a/src/position.rs
++++ b/src/position.rs
+@@ -518,7 +518,7 @@
+     Ok(result)
+ }
+ #[inline]
+-fn rights_mask(square: Square) -> u8 {
++pub(crate) fn rights_mask(square: Square) -> u8 {
+     match square.0 {
+         0 => WHITE_QUEENSIDE,
+         4 => WHITE_QUEENSIDE | WHITE_KINGSIDE,
+--- a/src/remembered.rs
++++ b/src/remembered.rs
+@@ -4,7 +4,7 @@
+ //! a usable mate bound can raise its record's depth after reporting metadata.
+ 
+ use crate::position::Position;
+-use crate::types::{Color, Move};
++use crate::types::{Color, Move, MoveKind, PieceKind};
+ 
+ const LOWER: u8 = 1;
+ const UPPER: u8 = 2;
+@@ -203,6 +203,32 @@
+         key as usize % self.groups.len()
+     }
+ 
++    /// Exact group for the already-selected legal quiet N/B/R/Q child. The
++    /// caller owns coherent ancestry; this predicts only the address key and
++    /// never constructs or substitutes child state, Query or secondary identity.
++    #[inline]
++    pub(crate) fn group_for_quiet_child(&self, parent: &Position, movement: Move) -> Option<usize> {
++        if movement.kind() != MoveKind::Ordinary { return None; }
++        let from = movement.from();
++        let to = movement.to();
++        let mover = parent.board[from.0 as usize];
++        if mover.is_empty() || mover.color() != parent.side
++            || !matches!(mover.kind(), PieceKind::Knight | PieceKind::Bishop | PieceKind::Rook | PieceKind::Queen)
++            || !parent.board[to.0 as usize].is_empty() { return None; }
++        let primary = parent.primary
++            ^ crate::identity::piece_keys(mover, from)[0]
++            ^ crate::identity::piece_keys(mover, to)[0];
++        let rights = parent.rights
++            & !(crate::position::rights_mask(from) | crate::position::rights_mask(to));
++        // Ordinary nonpawn moves expire EP. Primary is placement-only, so no
++        // old rule trailer is removed. Use the same unsigned composition and
++        // the actual live group count as group_for, including nonpowers of two.
++        let flags = rights as u32
++            | if mover.color().opponent() == Color::White { 16 } else { 0 };
++        let key = primary ^ (flags * 65536);
++        Some(key as usize % self.groups.len())
++    }
++
+     // Byte offsets only: no raw table address is returned or stored anywhere.
+     fn prefetch_offsets(&self, group: usize) -> Option<[usize; 2]> {
+         if group >= self.groups.len() { return None; }
+@@ -214,24 +240,36 @@
+     /// The temporary shared borrow ends before recursive mutable TT access.
+     pub(crate) fn prefetch_position(&self, position: &Position) -> bool {
+         #[cfg(all(target_arch = "x86_64", not(feature = "branch-transactions")))]
+-        {
+-            let group = self.group_for(position);
+-            let Some([first, last]) = self.prefetch_offsets(group) else { return false; };
+-            let base = self.groups.as_ptr().cast::<u8>();
+-            // SAFETY: the live Vec owns groups.len() initialized 48-byte groups.
+-            // Both offsets are inside the selected group. No reference/load is
+-            // made from either address, and neither address escapes this call.
+-            // x86-64's baseline includes SSE. These are read-prefetch hints, not
+-            // prefetch-for-write, synchronization, or a table-value observation.
+-            unsafe {
+-                use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+-                _mm_prefetch::<_MM_HINT_T0>(base.add(first).cast::<i8>());
+-                _mm_prefetch::<_MM_HINT_T0>(base.add(last).cast::<i8>());
+-            }
+-            true
+-        }
++        { self.prefetch_group(self.group_for(position)) }
+         #[cfg(any(not(target_arch = "x86_64"), feature = "branch-transactions"))]
+         { let _ = position; false }
++    }
++
++    pub(crate) fn prefetch_quiet_child(&self, parent: &Position, movement: Move) -> bool {
++        #[cfg(all(target_arch = "x86_64", not(feature = "branch-transactions")))]
++        {
++            let Some(group) = self.group_for_quiet_child(parent, movement) else { return false; };
++            self.prefetch_group(group)
++        }
++        #[cfg(any(not(target_arch = "x86_64"), feature = "branch-transactions"))]
++        { let _ = (parent, movement); false }
++    }
++
++    #[cfg(all(target_arch = "x86_64", not(feature = "branch-transactions")))]
++    fn prefetch_group(&self, group: usize) -> bool {
++        let Some([first, last]) = self.prefetch_offsets(group) else { return false; };
++        let base = self.groups.as_ptr().cast::<u8>();
++        // SAFETY: the live Vec owns groups.len() initialized 48-byte groups.
++        // Both offsets are inside the selected group. No reference/load is
++        // made from either address, and neither address escapes this call.
++        // x86-64's baseline includes SSE. These are read-prefetch hints, not
++        // prefetch-for-write, synchronization, or a table-value observation.
++        unsafe {
++            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
++            _mm_prefetch::<_MM_HINT_T0>(base.add(first).cast::<i8>());
++            _mm_prefetch::<_MM_HINT_T0>(base.add(last).cast::<i8>());
++        }
++        true
+     }
+ 
+     #[cfg(test)]
