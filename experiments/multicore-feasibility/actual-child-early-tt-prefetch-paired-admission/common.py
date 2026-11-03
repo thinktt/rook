@@ -8,7 +8,8 @@ READY=SOURCE/'source-ready.json';READY_SHA='f9ab33f6e0736608a0f5849f2e3fc5851a9b
 REVIEW=FEAS/'actual-child-early-tt-prefetch/authority-proof.md'
 PARENT_REVIEW=SOURCE/'parent-admission-review.md';PARENT_REVIEW_SHA='ebc7813ede25a1f2eb5e3b9a1222bc3b6e009a5241e4014ec637e6d6572c3a2a'
 SOURCE_IDENTITY='source-ready:'+READY_SHA
-EXCLUSIVE_PREFLIGHT=EXCLUSIVE_PREFLIGHT_SHA=None
+EXCLUSIVE_PREFLIGHT=RAW/'early-tt-paired-admission-preflight-20261103-01.json'
+EXCLUSIVE_PREFLIGHT_SHA='4776ad0091cd0c93d35bc28d13cb861c99b8b94558d1c4a6f4a6818be36e6677'
 EXPECTED_CHANGED=['src/ordinary.rs','src/ordinary/tt_prefetch_tests.rs','src/position.rs','src/remembered.rs']
 LINEAGE=['baselineSourceReady','sourcePatch','rebaseNote','oldAuthorityProof','oldDerivative','oldParentSourceReview','oldReviewedReserve','oldSourcePatch']
 DEFAULT_GROUPS=[
