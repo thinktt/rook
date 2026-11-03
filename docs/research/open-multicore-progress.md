@@ -10,8 +10,12 @@ passes982 lives/audits. Matching BMI/generic search sums change+0.084% at1,
 in this window,−0.127% with36/54 cases lower. Preserve exactaf96/profile73b0
 as a small mixed result;450e/CCC remain established options. No repeat,
 qualification, adoption or new-leader claim follows from these single observations.
-The paired-ray numeric/compiler admission is next; the early same-child TT hint
-is only source-ready and demanded map caching remains a lower-priority reserve.
+The [paired-ray admission](../../experiments/multicore-feasibility/paired-influence-admission/report.md)
+passes six controls, one generic build and actual callee/table/ABI review, with
+no added copy layer. Next is matched64-life old/new1/4 screen preparation using
+the existing images and four measured full-slot rotations. No speed is measured
+yet; the early same-child TT hint is only source-ready and demanded map caching
+remains a lower-priority reserve.
 
 The latest four-thread option is exact450e0bc5/profileeedd051f: the demanded
 pawn/cache helper joins the two original color helpers. Its

@@ -48,8 +48,11 @@ A later [BMI1 builder comparison](experiments/multicore-feasibility/bmi1-influen
 passes982 lives/audits. Its four-thread search sum is56.131170s versus56.202591s
 for450e in that window (−0.127%); BMI versus matching generic is slightly slower
 at1/3 and0.116% lower at4. Preserve this small mixed result without replacing the
-established options or adopting its source. The separate paired-ray numerical
-and compiler check is next; no new speed or qualification claim follows.
+established options or adopting its source. The separate
+[paired-ray check](experiments/multicore-feasibility/paired-influence-admission/report.md)
+passes six numerical controls, a generic build and emitted-code review; no added
+copy layer blocks the mechanism. A matched64-life timing screen is being prepared,
+with no measured speed or qualification claim yet.
 
 **This worktree is the deterministic multicore research branch.** The retained
 three-thread performance reference is `9287c579`, own profile `84c8606e`, with

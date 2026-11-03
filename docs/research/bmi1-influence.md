@@ -9,9 +9,11 @@ repeatability. Preserve exactaf9658e0/profile73b0f00f as a small mixed research
 result; keep450e/CCC as established options, without a repeat, qualification,
 adoption or new-leader claim. Canonical research source75 is unchanged.
 
-The separate paired-ray source remains unbuilt. Its six-control/one-build
-numeric/compiler admission is the next selected preparation; the early TT hint
-is only source-ready and demand-only map caching remains a lower-priority reserve.
+The separate [paired-ray admission](../../experiments/multicore-feasibility/paired-influence-admission/report.md)
+now passes six controls/one generic build and actual callee/table/ABI review.
+A matched64-life old/new1/4 screen is the next selected preparation; the early
+TT hint is only source-ready and demand-only map caching remains a lower-priority
+reserve. Neither implementation is combined with BMI1.
 
 The following paragraphs retain earlier checkpoints in chronological order.
 
