@@ -4,6 +4,15 @@ Updated 2026-11-03, imp2. Continuing under the
 [mission](../deterministic-multicore-mission.md); this is a progress assessment,
 not research closure or release approval.
 
+The latest [BMI1 own-PGO/full54 result](../../experiments/multicore-feasibility/bmi1-influence-direct-own-pgo/report.md)
+passes982 lives/audits. Matching BMI/generic search sums change+0.084% at1,
++0.015% at3 and−0.116% at4. Complete BMI4 is56.131170s versus56.202591s for450e4
+in this window,−0.127% with36/54 cases lower. Preserve exactaf96/profile73b0
+as a small mixed result;450e/CCC remain established options. No repeat,
+qualification, adoption or new-leader claim follows from these single observations.
+The paired-ray numeric/compiler admission is next; the early same-child TT hint
+is only source-ready and demanded map caching remains a lower-priority reserve.
+
 The latest four-thread option is exact450e0bc5/profileeedd051f: the demanded
 pawn/cache helper joins the two original color helpers. Its
 [exact-image repeat](../../experiments/multicore-feasibility/full-cache-peer-four-repeat/report.md)

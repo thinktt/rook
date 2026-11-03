@@ -1,19 +1,23 @@
-# BMI1 coherent Influence: selected source prototype
+# BMI1 coherent Influence: small mixed PGO result
 
-The generic [screen](../../experiments/multicore-feasibility/bmi1-influence-screen/report.md)
-now passes72 lives/840 posts,72 actual-process environment gates and36 CPU
-guards, terminal259.523/600s. BMI1/generic search medians sum0.300% lower at1
-and0.388% lower at4; the complete4-thread variant is0.777% below retained
-generic42135. Two of three cases improve in each mode; all matching ranges
-overlap. This is a tentative generic result, not a new PGO leader or a matched
-accepted-serial claim. Select one unchanged own-PGO/full54 continuation; all
-baselines remain preserved and paired geometry remains unbuilt.
+Current (2026-11-03): [own-PGO/full54](../../experiments/multicore-feasibility/bmi1-influence-direct-own-pgo/report.md)
+passes all982 lives and audits under the original3600s main-entry clock.
+Matching BMI/generic search sums change+0.084% at1 thread,+0.015% at3 and
+−0.116% at4. Complete BMI4 is56.131170s versus56.202591s for checked450e4,
+−0.127%, with36/54 cases lower. One observation per cell does not establish
+repeatability. Preserve exactaf9658e0/profile73b0f00f as a small mixed research
+result; keep450e/CCC as established options, without a repeat, qualification,
+adoption or new-leader claim. Canonical research source75 is unchanged.
 
-Current (2026-11-03): direct generic image94b7b826 passes21 focused checks and
+The separate paired-ray source remains unbuilt. Its six-control/one-build
+numeric/compiler admission is the next selected preparation; the early TT hint
+is only source-ready and demand-only map caching remains a lower-priority reserve.
+
+The following paragraphs retain earlier checkpoints in chronological order.
+
+At the direct-admission checkpoint, generic image94b7b826 passed21 checks and
 actual direct-dispatch lowering, all13 stages0 and terminal02f57850 at63.338s
-of900. No speed measurement yet. One unchanged matched72-life timing screen
-is frozen pending explicit activation; v1/39fc and all checked baselines remain
-preserved. The paired geometry prototype remains unbuilt.
+of900. Timing was then unrun; v1/39fc and all checked baselines were preserved.
 
 2026-11-02, imp2. Source/existing-image review; no new build or timing.
 The exact75-input research source,42135 generic and450e checked PGO artifact

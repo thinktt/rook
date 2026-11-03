@@ -44,6 +44,13 @@ A fresh build from this path is a new artifact, not the checked450e binary.
 [Build identity guidance](docs/production-build.md) separates research artifacts
 from the preserved serial release recipes.
 
+A later [BMI1 builder comparison](experiments/multicore-feasibility/bmi1-influence-direct-own-pgo/report.md)
+passes982 lives/audits. Its four-thread search sum is56.131170s versus56.202591s
+for450e in that window (−0.127%); BMI versus matching generic is slightly slower
+at1/3 and0.116% lower at4. Preserve this small mixed result without replacing the
+established options or adopting its source. The separate paired-ray numerical
+and compiler check is next; no new speed or qualification claim follows.
+
 **This worktree is the deterministic multicore research branch.** The retained
 three-thread performance reference is `9287c579`, own profile `84c8606e`, with
 `--tt-prefetch` and both inventory hooks. Its
@@ -92,10 +99,11 @@ the previous a4ec image and all predecessors remain preserved.
 These are single observations, not confidence intervals. Broader exact-image
 behavioral qualification and adoption remain open.
 
-The isolated three- and four-thread sources/images remain with their experiments; canonical branch
-source still preserves the [two-thread checkpoint](docs/research/deterministic-multicore-outcome.md)
-and its selected local behavioral evidence. Accepted serial release bytes below
-are unchanged. Historical KingWCR timings are not a matched comparison.
+The earlier [two-thread checkpoint](docs/research/deterministic-multicore-outcome.md)
+and all isolated three-/four-thread images retain their own evidence. Canonical
+research source now contains the75-input integration described above; accepted
+serial release bytes below are unchanged. Historical KingWCR timings are not a
+matched comparison.
 
 This research is governed by the [multicore mission](docs/deterministic-multicore-mission.md).
 On 2026-10-26 the owner restored an open architectural agenda: seek useful scaling
