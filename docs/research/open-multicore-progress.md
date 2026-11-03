@@ -68,12 +68,16 @@ check. The [subsequent exact4c6 mode4 observation](../../experiments/multicore-f
 passes the six fixed original35/08/43 unloaded/armed lives and70posts in14.516/600s.
 Native-only preload/actual DSO/env/roles pass, with594 owner samples and zero
 missing overruns/errors.578 PCs map to the main image,16 to libraries/other.
-The zero recognized-wait bin is incomplete:114 samples resolve only to an
-inlined usize comparison, so other main PCs cannot be called exposed work.
-Whole armed lifetime includes startup/root setup/shutdown; helpers are unsampled.
-All42 owned PIDs/TIDs exit/H8 is restored and the hold is released. One saved
-inline-context resolution is selected before architectural interpretation; no
-engine repeat, source change or new performance leader follows.
+The original zero recognized-wait bin was incomplete. A [saved-image inline pass](owner-sampler-rook-attribution.md)
+resolves all114 generic comparison samples into completion-wait code; including
+nested predicates gives132/594 wait-context samples (35:31/293,08:13/30,43:88/271).
+The remaining446 main PCs are not all exposed work: eager generation can overlap
+helpers and startup/teardown remain included. Tactical74/movegen53/attacks49/
+position49/Influence41 are coarse exclusive source families, not timing budgets.
+All42 owned PIDs/TIDs exit/H8 is restored and the hold is released. No engine
+repeat, source change or new performance leader follows. Next source judgment
+will assess ordering/generation work elimination against another helper/dataflow
+change, preserving prescribed priority and visitation semantics.
 
 Earlier checkpoints below preserve their own chronology and evidence.
 

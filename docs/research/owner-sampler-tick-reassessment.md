@@ -73,6 +73,7 @@ overruns/errors, all native and tool waits0 in14.516/600s. Native-only preload
 and actual DSO/role/env gating preserve unloaded supervisors and unchanged4c6
 bytes. All42 owned PIDs/TIDs are gone/H8 restored before release. This remains
 three-case macro-projection evidence, not universal engine safety or search-only
-component timing. Large inlined standard-library names require further saved
-inline-context resolution before attributing work versus waits. No new Rook run
-is selected by that read-only interpretation step.
+component timing. A [separate saved inline-context pass](owner-sampler-rook-attribution.md)
+resolves132/594 samples into completion-wait code, including all114 generic
+comparison samples. It adds no engine run and does not turn the remaining main
+PCs into exposed-work or critical-path fractions.
