@@ -1,0 +1,121 @@
+--- a/src/cache_peer_worker.rs
++++ b/src/cache_peer_worker.rs
+@@ -448,7 +448,34 @@
+         Ok(())
+     }
+ 
++    #[inline]
+     pub(crate) fn dispatch(
++        &mut self,
++        position: &Position,
++        influence: &Influence,
++        material: i32,
++        mobility_weights: [i32; 2],
++        shelter_weights: [i32; 2],
++        pawn: PawnRequest,
++    ) -> Result<DispatchToken, String> {
++        self.dispatch_impl::<false>(position, influence, material, mobility_weights, shelter_weights, pawn)
++    }
++
++    /// Evaluator-only entry: pawn.phase was derived from this same Position.
++    #[inline]
++    pub(crate) fn dispatch_from_evaluator(
++        &mut self,
++        position: &Position,
++        influence: &Influence,
++        material: i32,
++        mobility_weights: [i32; 2],
++        shelter_weights: [i32; 2],
++        pawn: PawnRequest,
++    ) -> Result<DispatchToken, String> {
++        self.dispatch_impl::<true>(position, influence, material, mobility_weights, shelter_weights, pawn)
++    }
++
++    fn dispatch_impl<const EVALUATOR_PHASE: bool>(
+         &mut self,
+         position: &Position,
+         influence: &Influence,
+@@ -480,7 +507,7 @@
+             return Err(error);
+         };
+         let sampled = generation % SAMPLE_STRIDE == 0;
+-        let phase = position.phase();
++        let phase = if EVALUATOR_PHASE { pawn.phase } else { position.phase() };
+         // SAFETY: The enclosing operation retains this exclusive original owner.
+         // Local Flight::None proves both old input readers and output reads ended.
+         unsafe {
+--- a/src/cache_peer_worker/cache_peer_tests.rs
++++ b/src/cache_peer_worker/cache_peer_tests.rs
+@@ -163,3 +163,61 @@
+     assert!(w.threads.iter().all(Option::is_none));
+     assert!(w.take_joined_cache().unwrap().select(&p,&m).reused);
+ }
++
++#[test]
++fn cache_peer_evaluator_phase_forwarding_matches_legacy_and_preserves_custom_request_phase() {
++    let (p,m,request) = fixture();
++    let mobility = [1771,333];
++    let shelter_weights = [919,2111];
++    let expected = crate::evaluator_worker::compute(&p,&m,request.material,mobility,shelter_weights);
++    let mut results = Vec::new();
++    for trusted in [false,true] {
++        let mut w = worker();
++        let mut oracle = PawnCache::new();
++        let mut outputs = Vec::new();
++        for reused in [false,true] {
++            let token = if trusted {
++                w.dispatch_from_evaluator(&p,&m,request.material,mobility,shelter_weights,request).unwrap()
++            } else {
++                w.dispatch(&p,&m,request.material,mobility,shelter_weights,request).unwrap()
++            };
++            let Flight::Published(metadata) = w.owner.flight else { panic!("dispatch did not own flight"); };
++            assert_eq!(metadata.phase,p.phase());
++            assert_eq!(metadata.generation,token.generation);
++            let expected_pawn = pawn_chain::compute(&p,&m,request.phase,request.material,
++                request.structure_weights,request.progress_weights,oracle.select(&p,&m));
++            let (chain,pawn) = w.complete().unwrap();
++            assert_eq!(chain.activity,expected.activity);
++            assert_eq!(chain.shelter,expected.shelter);
++            assert_eq!(pawn,expected_pawn);
++            assert_eq!(pawn.reused,reused);
++            assert!(matches!(w.owner.flight,Flight::None));
++            outputs.push((chain.activity,chain.shelter,pawn));
++        }
++        w.shutdown().unwrap();
++        let core = w.take_joined_cache().unwrap();
++        assert_eq!(core,oracle.into_core());
++        results.push((outputs,core));
++    }
++    assert_eq!(results[0],results[1]);
++
++    // Legacy direct callers independently control the pawn request phase.
++    let custom = PawnRequest { phase: Phase { opening: 0, middlegame: 0, endgame: 0 },
++        material: -71, structure_weights: [1811,37], progress_weights: [67,1919], ..request };
++    assert_ne!(custom.phase,p.phase());
++    let mut w = worker();
++    let mut oracle = PawnCache::new();
++    w.dispatch(&p,&m,request.material,mobility,shelter_weights,custom).unwrap();
++    let Flight::Published(metadata) = w.owner.flight else { panic!("legacy dispatch did not own flight"); };
++    assert_eq!(metadata.phase,p.phase());
++    assert_ne!(metadata.phase,custom.phase);
++    let expected_pawn = pawn_chain::compute(&p,&m,custom.phase,custom.material,
++        custom.structure_weights,custom.progress_weights,oracle.select(&p,&m));
++    let (chain,pawn) = w.complete().unwrap();
++    assert_eq!(chain.activity,expected.activity);
++    assert_eq!(chain.shelter,expected.shelter);
++    assert_eq!(pawn,expected_pawn);
++    assert_eq!(pawn.progress,0);
++    w.shutdown().unwrap();
++    assert_eq!(w.take_joined_cache().unwrap(),oracle.into_core());
++}
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -990,7 +990,7 @@
+         };
+         let worker = self.cache_peer_worker.as_mut().unwrap();
+         let result = (|| {
+-            let token = worker.dispatch(position, influence, material, self.weights.mobility, self.weights.shelter, request)?;
++            let token = worker.dispatch_from_evaluator(position, influence, material, self.weights.mobility, self.weights.shelter, request)?;
+             let central = positional_terms::central(influence, phase, self.weights.central);
+             let patterns = positional_terms::patterns(position);
+             let squares = self.root.square_balance_from(position, node.retained.nonking_squares);
