@@ -92,5 +92,5 @@ def prospective(require_final=False):
     return dict(schema='rook2-all-three-inventory-readiness-admission-preparation-v1',sourceReady=bind(READY),sourceIdentity='source-ready:'+READY_SHA,sourceProof=bind(REVIEW),parentSourceReview=bind(PARENT_REVIEW),
         source=r['sourceAfter'],baseline=r['sourceBefore'],retained=old,limits=LIMITS,stageCaps=caps(),helperCpus=H,actualHousekeepingNamespace=namespace,groups=selected,
         expectedExecutions=sum(len(g['expectedTests']) for g in selected),sourceFileCount=76,testsOnlyStackBytes=16777216,testPanic='unwind',testsTotalAllocatedSeconds=180,
-        newGenericBuilds=1,newRetainedBuilds=0,newEngineLives=0,newBenchmarks=0,newPgo=0,compilerReviewRequired=True,loweringSpans=LOWERING_SPANS,
+        newGenericBuilds=1,newRetainedBuilds=0,newEngineLives=0,newBenchmarks=0,newPgo=0,compilerReviewRequired=True,loweringSpans=[list(span) for span in LOWERING_SPANS],
         exclusivePreflight=preflight,pendingFinalInputs=[] if preflight else ['exclusivePreflight'],codegenIdentityFields=sorted(IDENTITY_FIELDS),inputSha256={str(p):sha(p) for p in sorted(set(paths))})

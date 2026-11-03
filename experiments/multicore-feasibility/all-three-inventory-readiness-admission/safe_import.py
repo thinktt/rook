@@ -13,6 +13,7 @@ import pipeline,audit,lowering,build_adapter
 assert pipeline.c is audit.c is lowering.c is build_adapter.c is c
 for path in c.HERE.glob('*.py'):ast.parse(path.read_text(),filename=str(path))
 p=c.prospective();assert p['sourceFileCount']==76 and len(p['groups'])==2 and all(g['features']==g['ignored']==[] for g in p['groups'])
+assert json.loads(json.dumps(p))==p,'prospective preparation must survive JSON round-trip'
 assert p['expectedExecutions']==sum(len(g['expectedTests']) for g in p['groups']) and len(p['groups'][1]['expectedTests'])==9
 assert [p['stageCaps'][g['name']] for g in p['groups']]==[90,90] and p['stageCaps']['generic-build']==300 and p['stageCaps']['saved-audit']==90
 assert p['limits']==dict(pipelineSeconds=900,cleanupSeconds=8,auditSeconds=90)
