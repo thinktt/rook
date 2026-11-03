@@ -67,6 +67,12 @@ passes in0.439/60s:29 samples,28 in the main ELF, zero overruns/errors and norma
 exit. Owner/helper alternate stacks are distinct8192-byte allocations on CPU14;
 all3 recorded PID/TIDs exit and H8 is restored. This covers the existing
 panic=abort Rust runtime's initialization and normal teardown, not unwinding,
-stack overflow, profiling accuracy or exact-engine compatibility. Prepare a
-separate fixed six-life unchanged-Rook observation next, without an engine
-rebuild or automatic execution. No Rook sample has yet been collected.
+stack overflow, profiling accuracy or exact-engine compatibility. The [subsequent six-life exact-Rook observation](../../experiments/multicore-feasibility/owner-sampler-rook-observation/report.md)
+then passes:70 original posts and594 whole-armed-owner samples, zero missing
+overruns/errors, all native and tool waits0 in14.516/600s. Native-only preload
+and actual DSO/role/env gating preserve unloaded supervisors and unchanged4c6
+bytes. All42 owned PIDs/TIDs are gone/H8 restored before release. This remains
+three-case macro-projection evidence, not universal engine safety or search-only
+component timing. Large inlined standard-library names require further saved
+inline-context resolution before attributing work versus waits. No new Rook run
+is selected by that read-only interpretation step.

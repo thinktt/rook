@@ -64,11 +64,16 @@ in7.184/60s. The original1ms gate remains failed; C admission is not Rust or
 engine profiling admission. The [single existing Rust smoke](../../experiments/multicore-feasibility/owner-sampler-10ms-rust-smoke/report.md)
 then passes in0.439/60s with29 clean samples/zero overruns and verified normal
 alternate-stack/runtime teardown. This remains a finite panic=abort compatibility
-check. Source-only preparation now targets one unloaded/armed pair on each of
-original35/08/43 with exact4c6 mode4. Only the real native exec may preload the
-collector; supervisors remain unloaded. Whole-lifetime owner attribution includes
-startup/shutdown and cannot directly price useful overlap or a critical path.
-No engine sampling, source change or new performance result has run yet.
+check. The [subsequent exact4c6 mode4 observation](../../experiments/multicore-feasibility/owner-sampler-rook-observation/report.md)
+passes the six fixed original35/08/43 unloaded/armed lives and70posts in14.516/600s.
+Native-only preload/actual DSO/env/roles pass, with594 owner samples and zero
+missing overruns/errors.578 PCs map to the main image,16 to libraries/other.
+The zero recognized-wait bin is incomplete:114 samples resolve only to an
+inlined usize comparison, so other main PCs cannot be called exposed work.
+Whole armed lifetime includes startup/root setup/shutdown; helpers are unsampled.
+All42 owned PIDs/TIDs exit/H8 is restored and the hold is released. One saved
+inline-context resolution is selected before architectural interpretation; no
+engine repeat, source change or new performance leader follows.
 
 Earlier checkpoints below preserve their own chronology and evidence.
 
