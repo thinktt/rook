@@ -74,17 +74,53 @@ pub(super) fn build(position: &Position) -> Influence {
     result
 }
 
-#[inline]
-fn first(blockers: u64, increasing: bool) -> u64 {
-    if blockers == 0 { 0 }
-    else if increasing { blockers & blockers.wrapping_neg() }
-    else { 1u64 << (63 - blockers.leading_zeros()) }
+// Each rank helper result is one byte; the complete static table is2KiB.
+const fn rank_pair_table() -> [[u8; 256]; 8] {
+    let mut table = [[0u8; 256]; 8];
+    let mut source = 0;
+    while source < 8 {
+        let mut occupied = 0;
+        while occupied < 256 {
+            let mut attacks = 0;
+            let mut file = source as i32 + 1;
+            while file < 8 {
+                let bit = 1u8 << file as u32;
+                attacks |= bit;
+                if occupied & bit as usize != 0 { break; }
+                file += 1;
+            }
+            file = source as i32 - 1;
+            while file >= 0 {
+                let bit = 1u8 << file as u32;
+                attacks |= bit;
+                if occupied & bit as usize != 0 { break; }
+                file -= 1;
+            }
+            table[source][occupied] = attacks;
+            occupied += 1;
+        }
+        source += 1;
+    }
+    table
 }
+static RANK_PAIR_ATTACKS: [[u8; 256]; 8] = rank_pair_table();
+
+/// Opposite rays include first blockers and exclude source. Byte-swap reverses
+/// line order only for files/diagonals (one square per rank byte), never ranks.
 #[inline]
-fn through(ray: u64, blocker: u64, increasing: bool) -> u64 {
-    if blocker == 0 { ray }
-    else if increasing { ray & (blocker | blocker.wrapping_sub(1)) }
-    else { ray & !blocker.wrapping_sub(1) }
+fn paired_attacks(blockers: u64, source: Square, line: u64, horizontal: bool) -> u64 {
+    let source_bit = 1u64 << source.0;
+    if horizontal {
+        let shift = (source.0 & 56) as u32;
+        let occupied = (blockers >> shift) as u8;
+        return u64::from(RANK_PAIR_ATTACKS[source.file() as usize][occupied as usize])
+            .wrapping_shl(shift) & line & !source_bit;
+    }
+    let occupied = (blockers & line) | source_bit;
+    let forward = occupied.wrapping_sub(source_bit.wrapping_shl(1));
+    let backward = occupied.swap_bytes()
+        .wrapping_sub(source_bit.swap_bytes().wrapping_shl(1)).swap_bytes();
+    (forward ^ backward) & line & !source_bit
 }
 
 /// For one source, original and weakened targets are disjoint. Different
@@ -99,29 +135,30 @@ pub(super) fn slider_masks<const KIND: usize>(planes: &[u64; 4], side: Color,
     let rooks = !planes[0] & !planes[1] & planes[2] & own;
     let bishops = planes[0] & planes[1] & !planes[2] & own;
     let enemy_kings = !planes[0] & planes[1] & planes[2] & !own;
-    let (rays, increasing) = influence_rays(source);
-    let directions = match KIND { 2 => 0..4, 3 => 4..8, 4 => 0..8,
+    let (rays, _) = influence_rays(source);
+    let pairs = match KIND { 2 => 0..2, 3 => 2..4, 4 => 0..4,
         _ => unreachable!("not an influence slider") };
     let mut normal = 0;
     let mut weak = 0;
-    for direction in directions {
-        let diagonal = direction < 4;
+    for pair in pairs {
+        let diagonal = pair < 2;
         let transparent = queens | enemy_kings | if diagonal { bishops } else { rooks };
-        let ray = rays[direction];
-        let stop = first(ray & occupied & !transparent, increasing[direction]);
-        let mut visited = through(ray, stop, increasing[direction]);
-        let step = DIRECTIONS[direction];
-        let forward = if side == Color::White { 1 } else { -1 };
-        if diagonal && step.1 == forward && stop & pawns != 0 {
-            // Add exactly one square past the stopping pawn, without inspecting
-            // that square's occupant. Intersect R to guard its board edge.
-            let delta = step.0 as i16 + 8 * step.1 as i16;
-            let extra = if delta > 0 { stop << delta as u32 }
-                else { stop >> (-delta) as u32 };
-            visited |= extra & ray;
+        let line = rays[2 * pair] | rays[2 * pair + 1];
+        let mut visited = paired_attacks(occupied & !transparent, source, line, pair == 3);
+        if diagonal {
+            let forward_ray = rays[2 * pair + usize::from(side == Color::Black)];
+            let stop = visited & pawns & forward_ray;
+            let shift = if pair == 0 { 9 } else { 7 };
+            let extra = if side == Color::White { stop.wrapping_shl(shift) }
+                else { stop.wrapping_shr(shift) };
+            // Exactly one square past the first forward own pawn, regardless
+            // of that square's occupant, BEFORE own-queen strength clipping.
+            visited |= extra & forward_ray;
         }
-        let queen = first(visited & queens, increasing[direction]);
-        let original = through(visited, queen, increasing[direction]);
+        // line excludes source, including when source itself is an own queen.
+        let original = if queens & line == 0 { visited } else {
+            visited & paired_attacks(queens, source, line, pair == 3)
+        };
         normal |= original;
         weak |= visited & !original;
     }
@@ -311,3 +348,7 @@ pub(super) fn emit_for_test<const SHIFT: i32>(previous: [u8; 64], normal: u64,
     sums.store(&mut bytes);
     bytes
 }
+
+#[cfg(test)]
+#[path = "paired_tests.rs"]
+mod paired_tests;

@@ -22,7 +22,7 @@ and all10 idle probes record0 CPU ticks. Root independently recomputed all10
 54-case sums and verified terminal bindings/cleanup. Single observations and
 whole-native CPU versus search-wall boundaries remain explicit. No new full12,
 mandatory, external gate, source adoption or release acceptance follows from this
-performance result alone. Source76 remains isolated; the integrated worktree stays75.
+performance result alone. Its source76 is now integrated as described below.
 
 The subsequent [exact-image local behavior](../../experiments/multicore-feasibility/paired-influence-behavior/report.md)
 passes75 ordinary lives: short1/3/4 plus mode4 regular12/632/5801posts and the
@@ -33,6 +33,13 @@ no repair/retry/ordinary rebuild or timing claim. Native resources are released.
 Old31/38 remain component evidence rather than fresh-image executions; default1
 mandatory and mode4 gameplay scopes remain distinct. External3288, inherited
 specification-owner questions and production/performance acceptance remain open.
+
+The [research-source integration](../../experiments/multicore-feasibility/paired-influence-research-integration/README.md)
+then copies only coherent.rs and the new paired test file into this worktree.
+All76 input hashes match the tested source; all203 protected artifacts remain
+unchanged. Default1/cap4, worker/cache authority and runtime options are unchanged.
+No new build/test/engine or release action ran. A fresh canonical build is a new
+artifact; preserved75-source and serial profiles must not be substituted.
 
 A separate [demand-only map-cache prototype](../../experiments/multicore-feasibility/demanded-influence-cache/parent-source-review.md)
 is source-ready on paired76 with64 exact-plane entries;7 default controls and2

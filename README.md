@@ -16,8 +16,9 @@ the corresponding450e modes. Four-thread CPU fell to218.606150s; its search
 time is19.205% below accepted serial at3.228x total CPU. New one-thread mode
 is1.289% below accepted serial in this window. Each cell has one observation;
 these are descriptive gains, not universal bounds or qualification. All766
-training/comparison/idle lives and saved audits passed. The isolated76-input
-source is not adopted here. Its [local behavioral lane](experiments/multicore-feasibility/paired-influence-behavior/report.md)
+training/comparison/idle lives and saved audits passed. The tested76-input
+source now [matches this research branch](experiments/multicore-feasibility/paired-influence-research-integration/README.md).
+Its [local behavioral lane](experiments/multicore-feasibility/paired-influence-behavior/report.md)
 passes exact-image mode4 regular12/632 and short1/3/4; a separate same-source
 default1 diagnostic passes7,673 mandatory cases. Library322 passes/1 ignored,
 diagnostic209 and development2 checks complete the selected scope. Full external
@@ -45,7 +46,7 @@ the ordinary image was unchanged. External acceptance and production/performance
 qualification remain separate. All872 earlier native lives passed; the original
 saved-auditor CPU-mask failure remains recorded alongside the passing corrected
 read-only audit, with no native/merge repeat. The prior three-thread options below
-remain preserved and remain the reference for three-thread use.
+remain preserved with their own evidence.
 
 A [paired12-game cost study](experiments/multicore-feasibility/full-cache-peer-four-game-cost/report.md)
 measured564.645295s versus569.851016s whole-native wall: four threads saved0.914%
@@ -53,12 +54,14 @@ at32.106% more CPU, with10/12 games faster. Main and Openings improved; Switchin
 was effectively flat. These lifetime measurements have different boundaries and
 workload from the54-case search timings and are not pooled with qualification.
 
-The [exact75-input source integration](experiments/multicore-feasibility/cache-peer-research-integration/README.md)
-is now this research worktree's engine source. Default execution remains one
+The [exact76-input source integration](experiments/multicore-feasibility/paired-influence-research-integration/README.md)
+is now this research worktree's engine source, extending the preserved75-input
+[cache-peer checkpoint](experiments/multicore-feasibility/cache-peer-research-integration/README.md).
+Default execution remains one
 thread; four-thread use is opt-in with `--threads=4 --owner-local-inventory
 --q-owner-local-inventory --tt-prefetch`, capped by permitted CPU affinity.
 No defaults, feature behavior or cache-failure semantics changed during copying.
-A fresh build from this path is a new artifact, not the checked450e binary.
+A fresh build from this path is a new artifact, not the checked4c6 binary.
 [Build identity guidance](docs/production-build.md) separates research artifacts
 from the preserved serial release recipes.
 
@@ -74,7 +77,8 @@ reduces summed three-case search medians1.625% at1 thread and2.539% at4, with
 matching CPU reductions. All three medians improve;35/43 ranges separate and08
 overlaps. The subsequent own-PGO/full54 result above supports retaining the
 paired image as the new performance leader; behavioral qualification is separate.
-The established450e/CCC options remain preserved; no adoption follows yet.
+The established450e/CCC options remain preserved. The research-source integration
+does not promote accepted main or release.
 
 **This worktree is the deterministic multicore research branch.** The retained
 three-thread performance reference is `9287c579`, own profile `84c8606e`, with
@@ -126,7 +130,7 @@ behavioral qualification and adoption remain open.
 
 The earlier [two-thread checkpoint](docs/research/deterministic-multicore-outcome.md)
 and all isolated three-/four-thread images retain their own evidence. Canonical
-research source now contains the75-input integration described above; accepted
+research source now contains the76-input integration described above; accepted
 serial release bytes below are unchanged. Historical KingWCR timings are not a
 matched comparison.
 

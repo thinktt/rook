@@ -11,14 +11,14 @@ lessons, unresolved obligations and the exact point at which work stopped.
 
 | Current fact | Evidence |
 |---|---|
-| Latest research performance leader, provisional | Paired Influence `4c6bea27`/profile `d5eb63bb`, isolated source76: matched search sums1–4 **66.775200 / 62.470375 / 56.020238 / 54.655357s**; lower than450e by2.330/2.272/2.907/2.999%. One observation/cell, no adoption or transferred qualification. |
+| Latest research performance leader, provisional | Paired Influence `4c6bea27`/profile `d5eb63bb`, tested source76 now integrated here: matched search sums1–4 **66.775200 / 62.470375 / 56.020238 / 54.655357s**; lower than450e by2.330/2.272/2.907/2.999%. One observation/cell; finite artifact-specific qualification, no main/release promotion. |
 | Retained performance reference | `9287c579`, own profile `84c8606e`, isolated source71, with `--tt-prefetch` and both inventory hooks |
 | Latest three-thread option, small repeated aggregate gain | Q entry-borrow `cccfd4a0`/profile `3b1d574b`: two-pass mean **57.386202s** versus **57.448183s** for 9287, 0.108% lower; pooled cases split 27/27 |
 | Preserved checker full54 repeat | Two-pass mean **57.598582s** versus **57.770969s** for previous `2bf44cd3`, 0.298% lower; both passes favor the new build, 40/54 pooled cases faster |
 | Retained comparisons | Prefetch `2bf44cd3`/profile `cd2261a8` and c242/profile `1a81bdac` remain preserved with their own local pre-gate evidence |
 | Latest finite fidelity scope | Exact4c6 passes short1/3/4 and mode4 regular12/632/5801posts;75ordinary lives including24 expectedfatal exit1. Same-source default1 diagnostic1f3e passes115files/7,673cases/117ops; library316fresh+6reuse/1ignored,diag209/dev2. All6stages/independent audit pass by1375.474/4200s, no repair/retry. Default1 mandatory remains distinct from mode4 ordinary. |
 | Earlier fidelity evidence | 450e and ccc/9287/2bf/c242 retain their own separate evidence and qualification limits. Older passes do not transfer to another ELF. |
-| Canonical research source | Exact75-input source03 is integrated; default1/cap4 with unchanged opt-in flags, cache authority and affinity/error behavior. A new build is distinct from checked450e. |
+| Canonical research source | [Exact paired76](experiments/multicore-feasibility/paired-influence-research-integration/README.md) is integrated, changing only coherent geometry plus its new test file from75. Default1/cap4, opt-in flags, cache authority and affinity/error behavior are unchanged. A new build is distinct from checked4c6; the old75 source/artifacts remain preserved. |
 | Accepted main/release | Unchanged; separately owned release work is untouched |
 | Parked Q lookahead policy | [Paired costs](experiments/multicore-feasibility/q-reply-lookahead-cost/report.md): raw existing-probe work47.034/75.461ns per proposed selection on35/43 before transport/producer costs; no worker built |
 | One-thread reliability | [Two-pass serial comparison](experiments/multicore-feasibility/one-thread-serial-repeat/report.md) passes all216 lives: overhead0.753%/0.497%, pooled0.625% wall/0.624% CPU; no universal bound |
@@ -28,7 +28,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Preserved BMI1 result | [BMI1 own-PGO/full54](experiments/multicore-feasibility/bmi1-influence-direct-own-pgo/report.md):982 lives/audits pass; matching changes+0.084%1/+0.015%3/−0.116%4. Small mixed result, preserved without adoption. |
 | Latest kernel admission | [Paired ray geometry](experiments/multicore-feasibility/paired-influence-admission/report.md): six controls/eight owned stage waits pass; generic9eeb and emitted GOT/table/ABI review accepted separately from raw accepted=false. Detached controller direct wait is unavailable; its retirement and post-exit audit are recorded. No speed/qualification claim. |
 | Latest bounded generic result | [Paired-ray64 screen](experiments/multicore-feasibility/paired-influence-screen/report.md): new/old search median sums−1.625% at1/−2.539% at4, CPU−1.621%/−2.541%. All3 case medians lower;35/43 ranges separate,08 overlaps. All64 lives/700posts/30guards/audits pass;4idle0ticks. No full54/qualification/adoption claim. |
-| Current work | Exact paired4c6 local behavior is closed and native resources released. A separate demanded-map cache78 source prototype is ready but unbuilt/untested; no native trial or source adoption selected by that record. Early TT hint is also unbuilt. |
+| Current work | Exact paired4c6 local behavior is closed and its source is integrated on the research branch; native resources are released. Separate demanded-map cache78 is ready but unbuilt/untested; no native trial selected by that record. Early TT hint75 is also unbuilt and would need an explicit current-source rebase before a matched trial. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is

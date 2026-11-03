@@ -1,25 +1,28 @@
 # Research source and preserved serial release builds
 
-This research branch now contains the exact75-input cache-peer source03,
-[verified against its frozen source map](../experiments/multicore-feasibility/cache-peer-research-integration/README.md).
+This research branch now contains the exact76-input paired Influence source,
+[verified against its tested source map](../experiments/multicore-feasibility/paired-influence-research-integration/README.md).
+The previous75-input cache-peer source03 remains preserved separately.
 Default execution remains one thread; opt-in thread budgets are capped at four
 and by permitted affinity. The measured four-thread configuration enables both
 inventory hooks and TT prefetch. No new build occurred during integration.
 
-The latest isolated research performance image is paired Influence
+The latest exact research performance image is paired Influence
 `4c6bea277a53f46c7f1e9ef6fa152c989932a6df7f6ee51951fe763aa7865dd0`
 at `/home/legolas/rook2-experiments/paired-influence-own-pgo-20261103-01/rook2-pgo`,
 with own profile `d5eb63bb0fd5ca562469b25661ce54888934d3be60aa582925012bd0c07851db`.
 Its [recipe and full54 evidence](../experiments/multicore-feasibility/paired-influence-own-pgo/report.md)
 bind source76,216 joint1–4 training lives, one canonical merge, one actual equal
-independent remerge and the use build. This worktree remains source75; neither
+independent remerge and the use build. This worktree matches source76; neither
 default Cargo nor the serial release builder selects or reproduces the paired
 artifact. Its [local behavioral lane](../experiments/multicore-feasibility/paired-influence-behavior/report.md)
 now passes exact ordinary mode4 regular12 and short1/3/4, with a distinct same-source
 default1 diagnostic `1f3ec3859e2d126a8cc360161259d74a8e7506f908f48fcf0fe5b23a6daefd66`
 at `/home/legolas/rook2-experiments/paired-influence-behavior-20261103-01/mandatory/diagnostic-target/x86_64-unknown-linux-gnu/release/rook2-diag`
 passing mandatory115/7673/117. This is finite local evidence, not external or
-production/performance acceptance. Do not combine its profile with source75.
+production/performance acceptance. Its existing artifact was not rebuilt during
+source integration. Do not combine its profile with source75 or a new derivative;
+a canonical-path rebuild remains a new artifact requiring its own checks.
 
 The previous behavior-checked research artifacts remain:
 
@@ -32,7 +35,8 @@ The previous behavior-checked research artifacts remain:
 The [own-PGO recipe and receipt](../experiments/multicore-feasibility/full-cache-peer-four-own-pgo/report.md)
 bind joint eight-mode432-life training, actual independent profile remerge,
 source and compiler flags. Default Cargo or release-builder invocations do not
-select or reproduce450e automatically. A canonical-path build is a new artifact
+select or reproduce450e automatically. Its old75-source profile is not for the
+current76-source tree. A canonical-path build is a new artifact
 requiring its own identity and validation. Preserve450e/eedd and the previous CCC
 three-thread option separately. The [behavior report](../experiments/multicore-feasibility/full-cache-peer-four-behavior/report.md)
 distinguishes exactmode4 regular12 from the separate default1 mandatory companion;
