@@ -1,5 +1,11 @@
 # BMI1 coherent Influence: selected source prototype
 
+Current (2026-11-03): direct generic image94b7b826 passes21 focused checks and
+actual direct-dispatch lowering, all13 stages0 and terminal02f57850 at63.338s
+of900. No speed measurement yet. One unchanged matched72-life timing screen
+is frozen pending explicit activation; v1/39fc and all checked baselines remain
+preserved. The paired geometry prototype remains unbuilt.
+
 2026-11-02, imp2. Source/existing-image review; no new build or timing.
 The exact75-input research source,42135 generic and450e checked PGO artifact
 remain preserved. Parked lazy77 is not the starting point.
@@ -82,3 +88,18 @@ Parent source review finds no blocker. Direct compilation/lowering is UNRUN
 and must prove the predicted call removal and unchanged return ABI. Preserve
 v1/39fc and its admission; its timing is now unselected. Screen drafts remain
 unfrozen/blocked until direct admission and explicit image/preflight selection.
+
+Direct [admission report](../../experiments/multicore-feasibility/bmi1-influence-direct-admission/report.md)
+binds the actual cold pointer to29150 BMI1 and2a820 generic; no safe thunk,
+outlined Builder wrapper, new dispatch return copy, hot detection or generic
+detour remains. The direct ordinary seam calls the pointer with original output
+and Position addresses; its prologue is0x4d8 versus retained0x4e8. Both producer
+prologues remain0x1c8; BMI1 has8 BLSI/9 ANDN/0 BLSMSK. These are actual static
+shapes, not dynamic traffic, stack highwater or speed evidence.
+
+The separately frozen [screen](../../experiments/multicore-feasibility/bmi1-influence-screen/plan.md)
+uses94b7/42135 with generic/BMI1 environment captured from each actual engine
+before first input. Guarded imports and syntax pass,371 inputs pinned, fresh
+preflight39151b97 clear. There is no new build/test/PGO/observer or per-life
+instruction trace. Reuse exact source/unit/codegen evidence and preserve all
+CPU/RSS/common-drift/guard/finite-replay limits.

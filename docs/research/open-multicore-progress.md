@@ -1,6 +1,6 @@
 # Open multicore research: current assessment
 
-Updated 2026-11-02, imp2. Continuing under the
+Updated 2026-11-03, imp2. Continuing under the
 [mission](../deterministic-multicore-mission.md); this is a progress assessment,
 not research closure or release approval.
 
@@ -69,6 +69,14 @@ only two v1 files and keeps the21 controls/arithmetic/feature guards unchanged.
 Parent review finds no source blocker; actual direct dispatch and no-copy code
 generation remain unverified. V1/39fc timing is unselected, and screen drafts
 remain blocked until direct admission and resource release.
+
+Direct BMI1 admission now passes all21 controls/13stage exits0, one generic
+build94b7 and actual no-thunk direct-call lowering. Independent terminal audit
+finishes63.338/900s without repair or replay. Actual8BLSI/9ANDN and the smaller
+ordinary prologue are static evidence, not a speed result. Imp3 releases its
+repaired timing window; one unchanged six-config72-life screen is frozen with
+actual engine-environment binding and fresh clear preflight. No new build,
+qualification, source adoption or positive performance claim follows yet.
 
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers

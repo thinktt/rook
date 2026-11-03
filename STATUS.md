@@ -1,4 +1,4 @@
-# Research status — active, 2026-11-02
+# Research status — active, 2026-11-03
 
 Toby resumed deterministic multicore research and assigned ownership to Imp2;
 imp2-lead is an independent adviser consulted selectively. The historical handoff
@@ -22,7 +22,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | One-thread reliability | [Two-pass serial comparison](experiments/multicore-feasibility/one-thread-serial-repeat/report.md) passes all216 lives: overhead0.753%/0.497%, pooled0.625% wall/0.624% CPU; no universal bound |
 | Provisional four-thread option | `450e0bc5`/profile `eedd051f`: initial full54−1.632% versus CCC3; exact-image repeat−1.482%/−1.703%, pooled−1.593% at+31.191% CPU. Pooled39/54 faster;36 faster in both passes,11 slower in both,7 mixed. Same-image3 remains slower than CCC3. |
 | Paired12-game cost | Exact450e4/CCC3 whole-native wall564.645295/569.851016s (−0.914%),CPU+32.106%,10/12 faster; Switching effectively flat. All24 lives/1264searches/11602posts pass; separate from54 search endpoints and earlier qualification. |
-| Current investigation | [BMI1 v1 admission](experiments/multicore-feasibility/bmi1-influence-admission/report.md) passes21 checks/build39fc and corrected saved lowering audit. A source-ready direct-pointer derivative removes the observed extra call before timing; separate paired-ray source remains unbuilt. All native work is held for Imp3. |
+| Current investigation | Direct BMI1 image94b7 passes21 checks/build/lowering, all13 stages0 and terminal63.338/900s. One matched72-life timing screen is frozen with actual-engine env binding and fresh exclusive preflight; no new speed result yet. Paired-ray source remains unbuilt. Checked450e/main/release remain unchanged. |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
