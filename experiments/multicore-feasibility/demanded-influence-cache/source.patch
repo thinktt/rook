@@ -1,0 +1,355 @@
+--- a/src/evaluator.rs
++++ b/src/evaluator.rs
+@@ -9,12 +9,16 @@
+ use crate::types::{Color, Move, MoveKind, Piece, PieceKind, Square};
+ use crate::{endgame, positional_terms, pawn_chain};
+ 
++#[path = "evaluator/demanded_influence.rs"]
++mod demanded_influence;
++
+ #[cfg(test)]
+ std::thread_local! {
+     static COHERENT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+ }
+ 
+ #[cfg(test)]
++// Counts actual coherent native executions, including misses but excluding memo hits.
+ pub(crate) fn coherent_build_count() -> u64 {
+     COHERENT_BUILDS.with(|count| count.get())
+ }
+@@ -361,6 +365,7 @@
+     colors_worker: Option<crate::colors_worker::ColorsWorker>,
+     owner_local_inventory: bool,
+     q_owner_local_inventory: bool,
++    demanded_influence: Option<demanded_influence::Cache>,
+     #[cfg(feature = "child-preparation")]
+     child_preparation: Option<crate::child_preparation::ChildPreparation>,
+     pub stats: EvalStats,
+@@ -390,6 +395,7 @@
+             colors_worker: None,
+             owner_local_inventory: self.owner_local_inventory,
+             q_owner_local_inventory: self.q_owner_local_inventory,
++            demanded_influence: None,
+             #[cfg(feature = "child-preparation")]
+             child_preparation: None,
+             stats: self.stats,
+@@ -412,6 +418,14 @@
+     }
+ 
+     pub fn new(position: &Position) -> Self {
++        // Study-only cold selection: absent/other values preserve OFF. Never
++        // inspect the environment or allocate at a demanded map call.
++        let requested = demanded_influence::requested(
++            std::env::var_os("ROOK2_DEMANDED_INFLUENCE_CACHE").as_deref());
++        Self::new_with_demanded_influence_cache(position, requested)
++    }
++
++    fn new_with_demanded_influence_cache(position: &Position, requested: bool) -> Self {
+         let parameters = Parameters::default();
+         let (root, weights, draw_preference, variation_range) = parameters.bind(position);
+         Self {
+@@ -429,6 +443,10 @@
+             colors_worker: None,
+             owner_local_inventory: false,
+             q_owner_local_inventory: false,
++            demanded_influence: if requested && !DIAGNOSTICS
++                && !cfg!(any(feature = "branch-transactions", feature = "child-preparation")) {
++                Some(demanded_influence::Cache::new())
++            } else { None },
+             #[cfg(feature = "child-preparation")]
+             child_preparation: None,
+             stats: EvalStats::default(),
+@@ -724,6 +742,7 @@
+ 
+     pub fn begin_search(&mut self, position: &Position) {
+         self.assert_pawn_healthy();
++        if let Some(cache) = self.demanded_influence.as_mut() { cache.clear(); }
+         #[cfg(feature = "child-preparation")]
+         if let Some(pool)=self.child_preparation.as_mut() {pool.reset();}
+         (
+@@ -756,6 +775,18 @@
+         scratch: &'a mut Option<Influence>,
+         coherent_geometry: bool,
+     ) -> &'a Influence {
++        self.ensure_influence_for_search_policy(position, scratch, coherent_geometry, true)
++    }
++
++    /// Geometry permission and observation permission are separate. Observed Q
++    /// recursion keeps its original producer choice while forbidding memo use.
++    pub(crate) fn ensure_influence_for_search_policy<'a>(
++        &mut self,
++        position: &Position,
++        scratch: &'a mut Option<Influence>,
++        coherent_geometry: bool,
++        allow_memo: bool,
++    ) -> &'a Influence {
+         if scratch.is_none() {
+             #[cfg(feature = "child-preparation")]
+             let prepared = if coherent_geometry {
+@@ -764,10 +795,17 @@
+             #[cfg(not(feature = "child-preparation"))]
+             let prepared: Option<Influence> = None;
+             *scratch = Some(if let Some(map)=prepared {map} else if coherent_geometry {
+-                let map = Influence::build_coherent(position);
+-                #[cfg(test)]
+-                COHERENT_BUILDS.with(|count| count.set(count.get() + 1));
+-                map
++                let build = || {
++                    let map = Influence::build_coherent(position);
++                    #[cfg(test)]
++                    COHERENT_BUILDS.with(|count| count.set(count.get() + 1));
++                    map
++                };
++                if allow_memo {
++                    if let Some(cache) = self.demanded_influence.as_mut() {
++                        cache.get_or_build(*position.attack_planes(), build)
++                    } else { build() }
++                } else { build() }
+             } else {
+                 Influence::build(position)
+             });
+@@ -1701,3 +1739,7 @@
+ #[cfg(test)]
+ #[path = "evaluator/cache_peer_tests.rs"]
+ mod cache_peer_tests;
++
++#[cfg(test)]
++#[path = "evaluator/demanded_influence_tests.rs"]
++mod demanded_influence_tests;
+--- /dev/null
++++ b/src/evaluator/demanded_influence.rs
+@@ -0,0 +1,85 @@
++//! Owner-only demand memo: exact coherent four-plane tags, complete native maps.
++//! Index collisions only replace one entry; validity and full equality admit hits.
++use crate::influence::Influence;
++use std::ffi::OsStr;
++
++const ENTRIES: usize = 64;
++#[derive(Clone, Copy)]
++struct Entry { valid: bool, key: [u64; 4], map: Influence }
++impl Entry {
++    const EMPTY: Self = Self { valid: false, key: [0; 4],
++        map: Influence { profiles: [[0; 64]; 2] } };
++}
++
++pub(super) fn requested(value: Option<&OsStr>) -> bool {
++    value == Some(OsStr::new("1"))
++}
++
++pub(super) struct Cache { entries: Box<[Entry; ENTRIES]> }
++impl Cache {
++    pub(super) fn new() -> Self { Self { entries: Box::new([Entry::EMPTY; ENTRIES]) } }
++    pub(super) fn clear(&mut self) {
++        for entry in self.entries.iter_mut() { entry.valid = false; }
++    }
++    #[inline]
++    fn index(key: [u64; 4]) -> usize {
++        let mixed = key[0] ^ key[1].rotate_left(13) ^ key[2].rotate_left(29) ^ key[3].rotate_left(47);
++        (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
++    }
++    #[inline]
++    pub(super) fn get_or_build(&mut self, key: [u64; 4], build: impl FnOnce() -> Influence) -> Influence {
++        let entry = &mut self.entries[Self::index(key)];
++        if entry.valid && entry.key == key { return entry.map; }
++        // Finish the original producer before publishing any replacement. A
++        // panic leaves the prior complete entry intact; no partial map exists.
++        let map = build();
++        *entry = Entry { valid: true, key, map };
++        map
++    }
++    #[cfg(test)]
++    pub(super) fn occupied(&self) -> usize { self.entries.iter().filter(|entry| entry.valid).count() }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn demanded_cache_exact_hit_miss_collision_zero_key_and_failed_fill() {
++        let mut cache = Cache::new();
++        let a = [0; 4];
++        let am = Influence { profiles: [[17; 64], [231; 64]] };
++        let bm = Influence { profiles: [[91; 64], [7; 64]] };
++        assert_eq!(cache.get_or_build(a, || am), am); // valid zero key is a real miss first.
++        assert_eq!(cache.get_or_build(a, || panic!("exact hit rebuilt")), am);
++        let b = (1..10000).map(|n| [n, 0, 0, 0]).find(|key| Cache::index(*key)==Cache::index(a)).unwrap();
++        assert_ne!(a,b);
++        assert_eq!(cache.get_or_build(b, || bm), bm);
++        assert_eq!(cache.get_or_build(b, || panic!("collision replacement not retained")), bm);
++        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            cache.get_or_build(a, || panic!("incomplete producer"));
++        }));
++        assert!(panic.is_err());
++        assert_eq!(cache.get_or_build(b, || panic!("failed fill destroyed old entry")), bm);
++        assert_eq!(cache.get_or_build(a, || am), am);
++        cache.clear();
++        assert_eq!(cache.occupied(),0);
++        assert_eq!(cache.get_or_build(a, || bm), bm);
++    }
++    #[test]
++    fn demanded_cache_every_plane_is_exact_authority_even_under_same_index() {
++        let key = [0; 4];
++        let delta = (1..10000u64).find(|value| Cache::index([*value,0,0,0])==Cache::index(key)).unwrap();
++        for plane in 0..4 {
++            let mut cache = Cache::new();
++            let a=Influence { profiles:[[13;64];2] };
++            let b=Influence { profiles:[[29;64];2] };
++            let mut other=key;
++            other[plane]=delta.rotate_right([0,13,29,47][plane]);
++            assert_ne!(other,key);
++            assert_eq!(Cache::index(other),Cache::index(key));
++            cache.get_or_build(key, || a);
++            assert_eq!(cache.get_or_build(other, || b), b);
++            assert_eq!(cache.get_or_build(other, || panic!("one-plane exact hit rebuilt")), b);
++        }
++    }
++}
+--- /dev/null
++++ b/src/evaluator/demanded_influence_tests.rs
+@@ -0,0 +1,133 @@
++//! Demand-only memo controls; no native execution has been performed for this draft.
++use super::*;
++use crate::engine::Search;
++use crate::history::SearchHistory;
++use crate::quiescence::Limits;
++use std::ffi::OsStr;
++const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
++const MIDDLE: &str = "r3k2r/ppp2ppp/2npbn2/3qp3/3PP3/2N1BN2/PPP2PPP/R2Q1RK1 b kq - 0 10";
++const SPARSE: &str = "6k1/5pp1/6p1/3P4/8/2N5/5P2/6K1 w - - 0 40";
++fn position(fen: &str) -> Position { let p=Position::from_fen(fen).unwrap();p.validate().unwrap();p }
++fn supported() -> bool { !cfg!(any(feature="branch-transactions",feature="child-preparation")) }
++fn configured<const D:bool>(p: &Position, on:bool) -> Evaluator<D> {
++    Evaluator::new_with_demanded_influence_cache(p,on)
++}
++fn occupied<const D:bool>(e: &Evaluator<D>) -> usize {
++    e.demanded_influence.as_ref().map_or(0,|cache|cache.occupied())
++}
++
++#[test]
++fn demanded_cache_cold_selector_default_off_diagnostic_and_features_clamp() {
++    assert!(!demanded_influence::requested(None));
++    for value in ["", "0", "true", "01", "2"] { assert!(!demanded_influence::requested(Some(OsStr::new(value)))); }
++    assert!(demanded_influence::requested(Some(OsStr::new("1"))));
++    let p=position(START);
++    assert!(configured::<false>(&p,false).demanded_influence.is_none());
++    assert!(configured::<true>(&p,true).demanded_influence.is_none());
++    assert_eq!(configured::<false>(&p,true).demanded_influence.is_some(),supported());
++    #[cfg(feature="branch-transactions")]
++    { assert!(configured::<false>(&p,true).research_clone().demanded_influence.is_none()); }
++}
++
++#[test]
++fn demanded_cache_actual_enabled_geometry_reuses_full_map_across_side_rights_ep() {
++    if !supported() { return; } // The selected optional-feature policy is OFF.
++    let variants=[
++        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
++        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
++        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b - - 0 1",
++        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w - - 0 1",
++    ];
++    let first=position(variants[0]);let mut evaluator=configured::<false>(&first,true);
++    assert!(evaluator.demanded_influence.is_some());
++    let count=coherent_build_count();
++    for (index,fen) in variants.iter().enumerate() {
++        let p=position(fen);assert_eq!(p.attack_planes(),first.attack_planes());
++        let mut map=None;
++        assert_eq!(*evaluator.ensure_influence_for_search(&p,&mut map,true),Influence::build(&p));
++        assert_eq!(occupied(&evaluator),1);
++        assert_eq!(coherent_build_count(),count+1,"only first demand executes native producer: {index}");
++    }
++    // Same producer/memo contract also covers the retained scalar zero-slider path.
++    let p=position(SPARSE);let mut evaluator=configured::<false>(&p,true);let count=coherent_build_count();
++    for _ in 0..2 {
++        let mut map=None;assert_eq!(*evaluator.ensure_influence_for_search(&p,&mut map,true),Influence::build(&p));
++    }
++    assert_eq!(coherent_build_count(),count+1);
++}
++
++#[test]
++fn demanded_cache_begin_search_clears_and_supplied_public_observed_fresh_bypass() {
++    let p=position(MIDDLE);let mut e=configured::<false>(&p,true);
++    let mut scratch=None;e.ensure_influence_for_search(&p,&mut scratch,true);
++    assert_eq!(occupied(&e),usize::from(supported()));
++    e.begin_search(&p);assert_eq!(occupied(&e),0);
++    let supplied=Influence{profiles:[[255;64],[3;64]]};let mut scratch=Some(supplied);
++    let count=coherent_build_count();assert_eq!(*e.ensure_influence_for_search(&p,&mut scratch,true),supplied);
++    assert_eq!(occupied(&e),0);assert_eq!(coherent_build_count(),count);
++    let mut scratch=None;assert_eq!(*e.ensure_influence(&p,&mut scratch),Influence::build(&p));
++    assert_eq!(occupied(&e),0);assert_eq!(coherent_build_count(),count);
++    let mut node=Node::root(p,&e.root);let mut scratch=None;
++    e.select_noncheck_stages_observed(&mut node,-10000,10000,false,&mut scratch,|_|{});
++    assert!(scratch.is_some());assert_eq!(occupied(&e),0);
++    let mut node=Node::root(p,&e.root);
++    e.full_detailed_observed(&mut node,&supplied,false,|_|{});
++    e.fresh_detailed_observed(&mut node,&supplied,false,|_|{});
++    assert_eq!(occupied(&e),0);
++    // The separate permission used by O::ENABLED Q support demand must retain
++    // coherent production while forbidding both a lookup and publication.
++    let mut scratch=None;let count=coherent_build_count();
++    assert_eq!(*e.ensure_influence_for_search_policy(&p,&mut scratch,true,false),Influence::build(&p));
++    assert_eq!(coherent_build_count(),count+1);assert_eq!(occupied(&e),0);
++    // Incoherent/stale public geometry remains scalar, even with cold memo ON.
++    let mut stale=p;stale.board[0]=Piece::EMPTY;let mut scratch=None;
++    assert_eq!(*e.ensure_influence(&stale,&mut scratch),Influence::build(&stale));
++    assert_eq!(occupied(&e),0);
++}
++
++#[test]
++fn demanded_cache_hit_miss_disabled_and_diagnostic_logical_events_match() {
++    fn verify<const D:bool>() {
++        let root=position(START);let mut off=configured::<D>(&root,false);let mut on=configured::<D>(&root,true);
++        for fen in [MIDDLE,SPARSE,MIDDLE,MIDDLE] {
++            let p=position(fen);let mut a=Node::root(p,&off.root);let mut b=a;
++            let (mut am,mut bm)=(None,None);
++            let x=*off.ensure_influence_for_search(&p,&mut am,true);
++            let y=*on.ensure_influence_for_search(&p,&mut bm,true);
++            assert_eq!((x,y),(Influence::build(&p),Influence::build(&p)));
++            let x=off.full(&mut a,&x,false);let y=on.full(&mut b,&y,false);
++            assert_eq!((x,a,off.stats),(y,b,on.stats));
++        }
++        assert_eq!(off.stats.influence_builds,4*u64::from(D));
++        assert_eq!(on.stats.influence_builds,off.stats.influence_builds);
++        assert_eq!(on.stats.relation_queries,off.stats.relation_queries);
++    }
++    verify::<false>();verify::<true>();
++}
++
++fn equal_search(a: &Search<false>, b: &Search<false>) {
++    assert_eq!(a.work(),b.work());assert_eq!(a.stats,b.stats);assert_eq!(a.evaluator.stats,b.evaluator.stats);
++    assert_eq!(a.learning.history,b.learning.history);assert_eq!(a.learning.killers,b.learning.killers);assert_eq!(a.learning.total,b.learning.total);
++    assert_eq!(a.pv,b.pv);assert_eq!(a.pv_len,b.pv_len);assert_eq!(a.extension_flags,b.extension_flags);
++    assert_eq!(a.remembered.as_ref().unwrap().tt_prefetch_test_state(),b.remembered.as_ref().unwrap().tt_prefetch_test_state());
++}
++
++#[test]
++fn demanded_cache_actual_native_search_on_off_preserves_nr_state_and_stop() {
++    for fen in [START,SPARSE] {
++        let p=position(fen);let mut off=Search::<false>::new(&p);let mut on=Search::<false>::new(&p);
++        off.evaluator=configured::<false>(&p,false);on.evaluator=configured::<false>(&p,true);
++        off.config.tts_bytes=65536;on.config.tts_bytes=65536;
++        let (mut ah,mut bh)=(SearchHistory::new(&p),SearchHistory::new(&p));
++        let a=off.run_iterations(p,&mut ah,2,Limits::default()).unwrap();
++        let b=on.run_iterations(p,&mut bh,2,Limits::default()).unwrap();
++        assert_eq!((&a.initial_candidates,a.score,&a.pv,a.work,a.stats,a.evaluations),
++                   (&b.initial_candidates,b.score,&b.pv,b.work,b.stats,b.evaluations));
++        assert_eq!((ah.search_ply(),bh.search_ply()),(0,0));equal_search(&off,&on);
++        if supported() { assert!(occupied(&on.evaluator)>0); }
++        let a=off.run_iterations(p,&mut ah,2,Limits{nodes:Some(1)});
++        let b=on.run_iterations(p,&mut bh,2,Limits{nodes:Some(1)});
++        match (a,b) { (Err(a),Err(b))=>assert_eq!(format!("{a:?}"),format!("{b:?}")), _=>panic!("one-node limit must stop both searches") }
++        assert_eq!((ah.search_ply(),bh.search_ply()),(0,0));equal_search(&off,&on);
++    }
++}
+--- a/src/quiescence.rs
++++ b/src/quiescence.rs
+@@ -431,8 +431,8 @@
+                                 alpha: lower,
+                             },
+                             || {
+-                                let map = self.evaluator.ensure_influence_for_search(
+-                                    &position, &mut influence, coherent_geometry,
++                                let map = self.evaluator.ensure_influence_for_search_policy(
++                                    &position, &mut influence, coherent_geometry, !O::ENABLED,
+                                 );
+                                 policy::destination_support(&position, map, movement.to())
+                             },
