@@ -22,13 +22,23 @@ and all10 idle probes record0 CPU ticks. Root independently recomputed all10
 54-case sums and verified terminal bindings/cleanup. Single observations and
 whole-native CPU versus search-wall boundaries remain explicit. No new full12,
 mandatory, external gate, source adoption or release acceptance follows from this
-performance result. Source76 remains isolated; the integrated worktree stays75.
+performance result alone. Source76 remains isolated; the integrated worktree stays75.
 
-Next selected work is exact-image local behavioral preparation using the existing
-recipe: a fresh same-source default1 diagnostic mandatory pass/library complement,
-short1/3/4 and mode4 regular12 with same-image continuity. Reuse prior component
-evidence as such, without relabeling it as fresh-image execution. No new ordinary
-build, training or timing repeat; native work is stopped during preparation.
+The subsequent [exact-image local behavior](../../experiments/multicore-feasibility/paired-influence-behavior/report.md)
+passes75 ordinary lives: short1/3/4 plus mode4 regular12/632/5801posts and the
+literal combine with fresh same-image continuity. Distinct default1 diagnostic
+1f3e passes115files/7673cases/117ops; library316fresh+6reused/1ignored,diag209/dev2
+pass. All6 stages and independent saved audit pass within1375.474/4200s with
+no repair/retry/ordinary rebuild or timing claim. Native resources are released.
+Old31/38 remain component evidence rather than fresh-image executions; default1
+mandatory and mode4 gameplay scopes remain distinct. External3288, inherited
+specification-owner questions and production/performance acceptance remain open.
+
+A separate [demand-only map-cache prototype](../../experiments/multicore-feasibility/demanded-influence-cache/parent-source-review.md)
+is source-ready on paired76 with64 exact-plane entries;7 default controls and2
+feature-clamp executions are drafts only. It preserves original demand/charges
+and explicitly excludes observed Q support. No build, timing or adoption is
+selected by that source checkpoint. The early TT hint remains unbuilt too.
 
 Earlier checkpoints below preserve their own chronology and evidence.
 

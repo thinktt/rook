@@ -14,8 +14,12 @@ Its [recipe and full54 evidence](../experiments/multicore-feasibility/paired-inf
 bind source76,216 joint1–4 training lives, one canonical merge, one actual equal
 independent remerge and the use build. This worktree remains source75; neither
 default Cargo nor the serial release builder selects or reproduces the paired
-artifact. Its exact-image local behavioral continuation is being prepared; older
-qualification does not transfer to it. Do not combine its profile with source75.
+artifact. Its [local behavioral lane](../experiments/multicore-feasibility/paired-influence-behavior/report.md)
+now passes exact ordinary mode4 regular12 and short1/3/4, with a distinct same-source
+default1 diagnostic `1f3ec3859e2d126a8cc360161259d74a8e7506f908f48fcf0fe5b23a6daefd66`
+at `/home/legolas/rook2-experiments/paired-influence-behavior-20261103-01/mandatory/diagnostic-target/x86_64-unknown-linux-gnu/release/rook2-diag`
+passing mandatory115/7673/117. This is finite local evidence, not external or
+production/performance acceptance. Do not combine its profile with source75.
 
 The previous behavior-checked research artifacts remain:
 

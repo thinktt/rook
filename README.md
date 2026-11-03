@@ -17,8 +17,12 @@ time is19.205% below accepted serial at3.228x total CPU. New one-thread mode
 is1.289% below accepted serial in this window. Each cell has one observation;
 these are descriptive gains, not universal bounds or qualification. All766
 training/comparison/idle lives and saved audits passed. The isolated76-input
-source is not adopted here; its exact-image local behavioral continuation is
-being prepared. Established450e/CCC artifacts and their evidence remain intact.
+source is not adopted here. Its [local behavioral lane](experiments/multicore-feasibility/paired-influence-behavior/report.md)
+passes exact-image mode4 regular12/632 and short1/3/4; a separate same-source
+default1 diagnostic passes7,673 mandatory cases. Library322 passes/1 ignored,
+diagnostic209 and development2 checks complete the selected scope. Full external
+and production/performance qualification remain separate. Established450e/CCC
+artifacts and their evidence remain intact.
 
 **Previous four-thread option, behavior checked.** Exact `450e0bc5`/profile `eedd051f`
 uses two color helpers and one authoritative pawn/cache helper. Its
