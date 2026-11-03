@@ -112,3 +112,14 @@ before first input. Guarded imports and syntax pass,371 inputs pinned, fresh
 preflight39151b97 clear. There is no new build/test/PGO/observer or per-life
 instruction trace. Reuse exact source/unit/codegen evidence and preserve all
 CPU/RSS/common-drift/guard/finite-replay limits.
+
+The next [own-PGO scope](/home/legolas/agent-memos/imp2-bmi1-own-pgo-full54-scope-20261103.md)
+is source/tool preparation only:432 joint training lives (generic/BMI at1/2/3/4),
+one canonical+actual equal remerge, one use-build,540 descriptive comparisons
+across10 configs and10 idle observations. It covers accepted serial,CCC3,450e4,
+new generic1/3/4 and selected BMI1/2/3/4; generic2 is intentionally unmeasured.
+Mode1 uses TTprefetchOFF, parallel modesON, both inventory hooks throughout.
+Existing short cases03/12 remain in every result but lack a meaningful coarse
+per-life whole-CPU/wall availability check; fixed52-case checks and five weighted
+full54 aggregate checks are preregistered from old evidence. No new profile,
+compiler or performance run has started; one3600s total clock is proposed.

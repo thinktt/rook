@@ -88,6 +88,15 @@ unchanged own-PGO/full54 continuation to test production code and breadth.
 Checked450e and CCC remain the current artifact-bound references; no source
 adoption or new qualification follows.
 
+The selected unchanged production-profile continuation is in source/tool
+preparation:432 joint1/2/3/4 generic/BMI training lives, actual equal remerge,
+one use-build and540 descriptive comparisons across10 configs plus10 idle.
+It includes the accepted serial/CCC3/current450e4 references and all selected
+BMI thread counts, with matching generic controls at1/3/4. No new native
+profile or production timing has started. Fixed long-case availability checks
+plus full54 aggregates retain the two short cases unfiltered; this is resource
+admission, not an optimization threshold.
+
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers
 compute independent color Activity/opposite-Shelter chains at actual FULL demand.
