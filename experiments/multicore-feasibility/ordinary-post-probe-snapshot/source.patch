@@ -1,0 +1,30 @@
+--- a/src/ordinary.rs
++++ b/src/ordinary.rs
+@@ -752,16 +752,16 @@
+             self.stats.ordinary_nodes += 1;
+         }
+         self.pv_len[p] = 0;
+-        let position = node.position;
++        let position = &node.position;
+         let checked = request
+             .checked
+-            .unwrap_or_else(|| movegen::in_check(&position, position.side));
++            .unwrap_or_else(|| movegen::in_check(position, position.side));
+         if policy::early_draw(history,p,checked,self.config.analysis,request.upper,&mut self.learning) {
+             return Ok(0);
+         }
+         let table = self.remembered.as_mut().unwrap();
+         let query = Query {
+-            group: table.group_for(&position),
++            group: table.group_for(position),
+             identity: position.secondary,
+             ply: p as i32,
+             target,
+@@ -778,6 +778,7 @@
+             }
+             return Ok(score);
+         }
++        let position = node.position;
+         let mut preferred = remembered.move_hint;
+         let mut quiet_checked = remembered.quiet_mate_checked;
+         let adjustment = policy::selective_depth(
