@@ -51,8 +51,11 @@ at1/3 and0.116% lower at4. Preserve this small mixed result without replacing th
 established options or adopting its source. The separate
 [paired-ray check](experiments/multicore-feasibility/paired-influence-admission/report.md)
 passes six numerical controls, a generic build and emitted-code review; no added
-copy layer blocks the mechanism. A matched64-life timing screen is being prepared,
-with no measured speed or qualification claim yet.
+copy layer blocks the mechanism. Its [matched64-life generic screen](experiments/multicore-feasibility/paired-influence-screen/report.md)
+reduces summed three-case search medians1.625% at1 thread and2.539% at4, with
+matching CPU reductions. All three medians improve;35/43 ranges separate and08
+overlaps. An unchanged-source own-PGO/full54 comparison is being prepared.
+The established450e/CCC options remain preserved; no adoption follows yet.
 
 **This worktree is the deterministic multicore research branch.** The retained
 three-thread performance reference is `9287c579`, own profile `84c8606e`, with

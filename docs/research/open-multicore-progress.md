@@ -12,10 +12,12 @@ as a small mixed result;450e/CCC remain established options. No repeat,
 qualification, adoption or new-leader claim follows from these single observations.
 The [paired-ray admission](../../experiments/multicore-feasibility/paired-influence-admission/report.md)
 passes six controls, one generic build and actual callee/table/ABI review, with
-no added copy layer. Next is matched64-life old/new1/4 screen preparation using
-the existing images and four measured full-slot rotations. No speed is measured
-yet; the early same-child TT hint is only source-ready and demanded map caching
-remains a lower-priority reserve.
+no added copy layer. Its [matched64-life generic screen](../../experiments/multicore-feasibility/paired-influence-screen/report.md)
+improves summed three-case search medians1.625% at1/2.539% at4; all3 case medians
+are lower,35/43 ranges separate and08 overlaps. All64 lives/700posts and30 CPU
+guards pass. Next is unchanged paired own-PGO/full54 preparation, with no broader
+speed or qualification claim. The early TT hint remains source-ready and demanded
+map caching is a lower-priority reserve.
 
 The latest four-thread option is exact450e0bc5/profileeedd051f: the demanded
 pawn/cache helper joins the two original color helpers. Its

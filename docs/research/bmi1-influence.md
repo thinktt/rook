@@ -11,9 +11,11 @@ adoption or new-leader claim. Canonical research source75 is unchanged.
 
 The separate [paired-ray admission](../../experiments/multicore-feasibility/paired-influence-admission/report.md)
 now passes six controls/one generic build and actual callee/table/ABI review.
-A matched64-life old/new1/4 screen is the next selected preparation; the early
-TT hint is only source-ready and demand-only map caching remains a lower-priority
-reserve. Neither implementation is combined with BMI1.
+Its [matched64-life generic screen](../../experiments/multicore-feasibility/paired-influence-screen/report.md)
+improves summed three-case search medians1.625% at1/2.539% at4, with35/43 ranges
+separated and08 overlapping. Unchanged paired own-PGO/full54 preparation is next;
+the early TT hint is only source-ready and demanded map caching remains a
+lower-priority reserve. Neither implementation is combined with BMI1.
 
 The following paragraphs retain earlier checkpoints in chronological order.
 
