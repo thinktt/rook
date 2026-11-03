@@ -1,0 +1,11 @@
+# Lazy-low partition: focused/compiler admission
+
+Raw admission completed with all fourteen literal tests passing across two groups: seven new lazy-low controls and seven unchanged tactical controls. None were ignored. The tests cover deferred lengths, callback order/count/duplicates, preferred boundaries, unsigned keys, gap-six ties, scratch reuse and callback-panic preservation. They ran on the recorded test ELF with `panic=unwind`; this differs from the production generic build's `panic=abort`.
+
+One new generic image, `08052dda`, was built from the immutable 77-file candidate against the 76-file paired baseline. Retained generic `9eeb` was reused. Actual library/bin codegen options matched the retained receipt: opt3, one codegen unit, debug1, x86-64 and abort; the binary used thin LTO and the library linker-plugin LTO. Metadata and extra-filename are recorded identity fields. Full source maps and 258 preparation pins remain external.
+
+One candidate nm/objdump pass saved optimized code, source contexts and section data. Retained lowering was reused. Owner review accepts the compiler premise for one generic screen: both compiled ordering owners bypass scratch writes and final copies for all-low lists. Mixed lists pay new checks and one deferred prefix memcpy. Ordinary reservation remains0x48; Q grows0x78→0x88; whole text grows336 bytes. [compiler-review.md](compiler-review.md) records the actual branches and limitations. Raw collector nonacceptance remains immutable; separate parent acceptance establishes no speed claim.
+
+All five stage waits and the joined controller returned 0. Pipeline state completed at 25.924s; the sole independent terminal saved auditor and its joined supervisor returned 0 at 56.339s within the original 900s main-entry clock. Imports precede main. All ten selected recorded PIDs were absent; H8 and 241 housekeeping entries restored. Root corrected only a saved-receipt filename assumption.
+
+[results.json](results.json) and [closure.json](closure.json) bind executable receipts, terminal/wait, actual joined observation, root check and setup. Full maps/assembly stay external. No retry, engine replay, timing, PGO, performance qualification or automatic follow-on occurred.
