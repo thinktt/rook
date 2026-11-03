@@ -1,0 +1,263 @@
+--- a/src/tactical.rs
++++ b/src/tactical.rs
+@@ -347,14 +347,22 @@
+     for &movement in list.as_slice() {
+         let priority = priority_for(movement);
+         if priority > 1 {
++            if first == MOVE_CAPACITY && low != 0 {
++                scratch[..low].copy_from_slice(&list.moves[..low]);
++            }
+             first -= 1;
+             scratch[first] = movement;
+             priorities[first] = priority;
+         } else {
+-            scratch[low] = movement;
++            if first != MOVE_CAPACITY {
++                scratch[low] = movement;
++            }
+             low += 1;
+         }
+     }
++    if first == MOVE_CAPACITY {
++        return;
++    }
+     priority_sequence(&mut scratch[first..], &mut priorities[first..]);
+     let preferred = MOVE_CAPACITY - first;
+     list.moves[..preferred].copy_from_slice(&scratch[first..]);
+@@ -362,6 +370,10 @@
+ }
+ 
+ #[cfg(test)]
++#[path = "tactical/lazy_low_partition_tests.rs"]
++mod lazy_low_partition_tests;
++
++#[cfg(test)]
+ mod tests {
+     use super::*;
+     use crate::movegen::{generate_legal, in_check};
+--- /dev/null
++++ b/src/tactical/lazy_low_partition_tests.rs
+@@ -0,0 +1,223 @@
++//! Differential controls for the actual shared ordering owner.
++use super::*;
++
++// Frozen paired76 order_by body; only the function name/visibility differ.
++fn frozen_order_by(
++    list: &mut MoveList,
++    workspace: &mut OrderingScratch,
++    mut priority_for: impl FnMut(Move) -> u32,
++) {
++    let scratch = &mut workspace.moves;
++    let priorities = &mut workspace.priorities;
++    let mut low = 0;
++    let mut first = MOVE_CAPACITY;
++    for &movement in list.as_slice() {
++        let priority = priority_for(movement);
++        if priority > 1 {
++            first -= 1;
++            scratch[first] = movement;
++            priorities[first] = priority;
++        } else {
++            scratch[low] = movement;
++            low += 1;
++        }
++    }
++    priority_sequence(&mut scratch[first..], &mut priorities[first..]);
++    let preferred = MOVE_CAPACITY - first;
++    list.moves[..preferred].copy_from_slice(&scratch[first..]);
++    list.moves[preferred..preferred + low].copy_from_slice(&scratch[..low]);
++}
++
++fn input(len: usize) -> MoveList {
++    let mut list = MoveList::new();
++    for (index, movement) in list.moves.iter_mut().enumerate() {
++        // Opaque values also make writes outside the used prefix visible.
++        *movement = Move((index as u16).wrapping_mul(4051).wrapping_add(17));
++    }
++    list.len = len;
++    list
++}
++
++fn mixed_scores(len: usize) -> Vec<u32> {
++    let mut state = 0x9e37_79b9u32;
++    (0..len)
++        .map(|_| {
++            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            match (state >> 16) & 7 {
++                0 => 0,
++                1 => 1,
++                2..=4 => 2,
++                5 => u32::MAX,
++                _ => state,
++            }
++        })
++        .collect()
++}
++
++fn compare(
++    original: &MoveList,
++    scores: &[u32],
++    old_workspace: &mut OrderingScratch,
++    new_workspace: &mut OrderingScratch,
++) {
++    assert_eq!(original.len, scores.len());
++    let mut expected = original.clone();
++    let mut actual = original.clone();
++    let mut old_calls = Vec::new();
++    let mut new_calls = Vec::new();
++    frozen_order_by(&mut expected, old_workspace, |movement| {
++        let index = old_calls.len();
++        old_calls.push(movement);
++        scores[index]
++    });
++    order_by(&mut actual, new_workspace, |movement| {
++        let index = new_calls.len();
++        new_calls.push(movement);
++        scores[index]
++    });
++    assert_eq!(old_calls.as_slice(), original.as_slice());
++    assert_eq!(new_calls, old_calls);
++    assert_eq!(actual.len, original.len);
++    assert_eq!(expected.len, original.len);
++    assert_eq!(actual.moves, expected.moves);
++    assert_eq!(&actual.moves[original.len..], &original.moves[original.len..]);
++}
++
++#[test]
++fn lazy_low_all_deferred_lengths_match_frozen_full_arrays() {
++    let mut old_workspace = OrderingScratch::new();
++    let mut new_workspace = OrderingScratch::new();
++    for len in 0..=MOVE_CAPACITY {
++        let scores: Vec<u32> = (0..len).map(|index| (index & 1) as u32).collect();
++        compare(&input(len), &scores, &mut old_workspace, &mut new_workspace);
++    }
++}
++
++#[test]
++fn lazy_low_first_preferred_boundaries_and_all_preferred_match_frozen() {
++    let original = input(MOVE_CAPACITY);
++    let mut old_workspace = OrderingScratch::new();
++    let mut new_workspace = OrderingScratch::new();
++    for first in [0, 1, 6, 255, 511] {
++        let mut scores: Vec<u32> = (0..MOVE_CAPACITY)
++            .map(|index| (index & 1) as u32)
++            .collect();
++        scores[first] = u32::MAX;
++        compare(&original, &scores, &mut old_workspace, &mut new_workspace);
++    }
++    let scores: Vec<u32> = (0..MOVE_CAPACITY)
++        .map(|index| if index % 13 == 0 { u32::MAX } else { 2 })
++        .collect();
++    compare(&original, &scores, &mut old_workspace, &mut new_workspace);
++}
++
++#[test]
++fn lazy_low_mixed_lengths_and_unsigned_keys_match_frozen() {
++    let mut old_workspace = OrderingScratch::new();
++    let mut new_workspace = OrderingScratch::new();
++    for len in 0..=MOVE_CAPACITY {
++        compare(&input(len), &mixed_scores(len), &mut old_workspace, &mut new_workspace);
++    }
++}
++
++#[test]
++fn lazy_low_callback_order_count_and_duplicates_match_frozen() {
++    let mut original = input(9);
++    original.moves[..9].copy_from_slice(&[
++        Move(0xbeef), Move(0), Move(0xbeef), Move(0xffff), Move(0),
++        Move(0xbeef), Move(7), Move(7), Move(0xffff),
++    ]);
++    compare(
++        &original,
++        &[0, 1, 2, u32::MAX, 2, 1, 0, u32::MAX, 2],
++        &mut OrderingScratch::new(),
++        &mut OrderingScratch::new(),
++    );
++}
++
++#[test]
++fn lazy_low_scratch_reuse_survives_all_low_empty_and_mixed_calls() {
++    let mut old_workspace = OrderingScratch::new();
++    let mut new_workspace = OrderingScratch::new();
++    for scores in [
++        mixed_scores(512),
++        vec![1; 512],
++        vec![],
++        vec![0; 6],
++        vec![u32::MAX; 512],
++        vec![0; 512],
++        mixed_scores(257),
++        mixed_scores(1),
++    ] {
++        compare(&input(scores.len()), &scores, &mut old_workspace, &mut new_workspace);
++    }
++}
++
++#[test]
++fn lazy_low_explicit_gap_six_tie_fixture_is_not_original_stable_sort() {
++    let original = input(9);
++    let scores = [0, 3, 2, 2, 2, 2, 2, 2, 1];
++    let mut actual = original.clone();
++    let mut calls = 0;
++    order_by(&mut actual, &mut OrderingScratch::new(), |_| {
++        let priority = scores[calls];
++        calls += 1;
++        priority
++    });
++    // Preferred reversal gives keys [2,2,2,2,2,2,3]. Released modulo-six
++    // tie semantics give slots [6,1,2,3,4,5,0], then the stable low suffix.
++    let indices = [1, 6, 5, 4, 3, 2, 7, 0, 8];
++    let mut expected = original.clone();
++    for (output, index) in indices.into_iter().enumerate() {
++        expected.moves[output] = original.moves[index];
++    }
++    assert_eq!(calls, original.len);
++    assert_eq!(actual.len, original.len);
++    assert_eq!(actual.moves, expected.moves);
++}
++
++#[cfg(panic = "unwind")]
++#[test]
++fn lazy_low_callback_panic_keeps_full_list_and_allows_scratch_reuse() {
++    let mut old_workspace = OrderingScratch::new();
++    let mut new_workspace = OrderingScratch::new();
++    for (panic_at, first_preferred) in [
++        (0, None), (1, Some(1)), (6, Some(1)),
++        (255, Some(255)), (511, Some(1)), (511, None),
++    ] {
++        let original = input(MOVE_CAPACITY);
++        let mut scores = vec![1; MOVE_CAPACITY];
++        if let Some(index) = first_preferred {
++            scores[index] = u32::MAX;
++        }
++        let mut expected = original.clone();
++        let mut actual = original.clone();
++        let mut old_calls = Vec::new();
++        let mut new_calls = Vec::new();
++        let old_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            frozen_order_by(&mut expected, &mut old_workspace, |movement| {
++                let index = old_calls.len();
++                old_calls.push(movement);
++                if index == panic_at { panic!("frozen callback stop"); }
++                scores[index]
++            });
++        }));
++        let new_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            order_by(&mut actual, &mut new_workspace, |movement| {
++                let index = new_calls.len();
++                new_calls.push(movement);
++                if index == panic_at { panic!("candidate callback stop"); }
++                scores[index]
++            });
++        }));
++        assert!(old_panic.is_err() && new_panic.is_err());
++        assert_eq!(old_calls.as_slice(), &original.moves[..=panic_at]);
++        assert_eq!(new_calls, old_calls);
++        assert_eq!(actual.len, original.len);
++        assert_eq!(expected.len, original.len);
++        assert_eq!(actual.moves, original.moves);
++        assert_eq!(expected.moves, original.moves);
++        compare(&input(512), &mixed_scores(512), &mut old_workspace, &mut new_workspace);
++        compare(&input(512), &vec![0; 512], &mut old_workspace, &mut new_workspace);
++    }
++}
