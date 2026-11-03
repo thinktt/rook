@@ -1,8 +1,8 @@
 # Owner sampler: evidence for a slower control period
 
-2026-11-03, imp2, following an independent Sol source/metadata review. No timer,
-sampler, engine or profiling probe was run for this reassessment. The current
-paired own-PGO stream remains the only native job.
+2026-11-03, imp2, following an independent Sol source/metadata review. The initial reassessment was source/metadata only. The subsequent synthetic10ms
+control below is a separate executed admission; it does not revise the failed1ms
+result. No engine has been sampled.
 
 The historical [1ms control](../../experiments/multicore-feasibility/owner-sampler/report.md)
 remains failed. Each owner-CPU phase lasted about1.00001s but delivered250 samples,
@@ -53,3 +53,14 @@ Evidence: running-kernel configuration at
 the [collector/control setup](../../experiments/multicore-feasibility/owner-sampler/plan.md),
 and original [phase endpoints](/home/legolas/rook2-experiments/owner-sampler-20261101-01/armed-1000/stdout.txt)
 and [raw notifications](/home/legolas/rook2-experiments/owner-sampler-20261101-01/armed-1000/samples.jsonl).
+
+The later [two-life10ms C control](../../experiments/multicore-feasibility/owner-sampler-10ms-control/report.md)
+passes on the retained artifacts without rebuilding: collector-free then armed,
+7.184s within60s. Both one-second busy phases deliver100 samples, with no
+nonblocked overruns and all within-phase gaps in the prospective6–14ms band.
+Fourteen overruns are confined to intentional masking tests and never weight PCs;
+negative sleep/I/O, actual owner/creator/recipient, mapping, recursion, pending
+notification/EINTR and gross contemporaneous overhead checks pass. All processes
+exit and H8 affinity is restored before release. This admits the coarse C route
+only. A single existing Rust smoke at10ms is now being prepared source-only;
+Rust runtime compatibility and unchanged-Rook attribution remain unadmitted.

@@ -57,6 +57,13 @@ this is not a universal rejection of demand caching. The earlier TT hint has
 been mechanically rebased onto paired76 with the exact same four-file delta;
 it remains unbuilt and untested on that base.
 
+A [slower synthetic owner-sampler control](../../experiments/multicore-feasibility/owner-sampler-10ms-control/report.md)
+now passes at10ms on existing binaries:100 samples in each busy phase, zero
+nonblocked overruns, all cadence/targeting/negative/gross-overhead checks pass
+in7.184/60s. The original1ms gate remains failed; C admission is not Rust or
+engine profiling admission. Prepare one existing Rust smoke separately before
+using this route for attribution of the unchanged retained image.
+
 Earlier checkpoints below preserve their own chronology and evidence.
 
 The earlier [BMI1 own-PGO/full54 result](../../experiments/multicore-feasibility/bmi1-influence-direct-own-pgo/report.md)
