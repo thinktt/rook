@@ -1,5 +1,14 @@
 # BMI1 coherent Influence: selected source prototype
 
+The generic [screen](../../experiments/multicore-feasibility/bmi1-influence-screen/report.md)
+now passes72 lives/840 posts,72 actual-process environment gates and36 CPU
+guards, terminal259.523/600s. BMI1/generic search medians sum0.300% lower at1
+and0.388% lower at4; the complete4-thread variant is0.777% below retained
+generic42135. Two of three cases improve in each mode; all matching ranges
+overlap. This is a tentative generic result, not a new PGO leader or a matched
+accepted-serial claim. Select one unchanged own-PGO/full54 continuation; all
+baselines remain preserved and paired geometry remains unbuilt.
+
 Current (2026-11-03): direct generic image94b7b826 passes21 focused checks and
 actual direct-dispatch lowering, all13 stages0 and terminal02f57850 at63.338s
 of900. No speed measurement yet. One unchanged matched72-life timing screen

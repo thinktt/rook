@@ -78,6 +78,16 @@ repaired timing window; one unchanged six-config72-life screen is frozen with
 actual engine-environment binding and fresh clear preflight. No new build,
 qualification, source adoption or positive performance claim follows yet.
 
+The unchanged direct-BMI generic screen completes72 lives/840 posts, all72
+actual native-environment witnesses and36 CPU guards by259.523/600s. BMI versus
+matching generic summed search medians fall0.300% at1 and0.388% at4; complete
+BMI4 versus42135 falls0.777%. Both modes improve2/3 cases; matched ranges all
+overlap. Whole-CPU changes track wall changes, but there is no causal common-
+drift subtraction, confidence bound or production extrapolation. Select one
+unchanged own-PGO/full54 continuation to test production code and breadth.
+Checked450e and CCC remain the current artifact-bound references; no source
+adoption or new qualification follows.
+
 The historical three-thread architecture below remains the foundation. One coordinator preserves
 King's search, pawn-cache accesses, state updates and logical work. Two helpers
 compute independent color Activity/opposite-Shelter chains at actual FULL demand.
