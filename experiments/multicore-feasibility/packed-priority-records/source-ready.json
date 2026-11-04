@@ -1,0 +1,143 @@
+{
+  "schema": "rook2-packed-priority-records-source-ready-v1",
+  "status": "SOURCE READY ONLY; uncompiled and untested; parent owns any native discriminator",
+  "sourceRoot": "/home/legolas/rook2-experiments/workspaces/packed-priority-records-20261104-01",
+  "baselineRoot": "/home/legolas/rook2-experiments/workspaces/paired-influence-20261102-01",
+  "baselineSourceReady": {
+    "path": "/home/legolas/rook2-multicore/experiments/multicore-feasibility/paired-influence/source-ready.json",
+    "sha256": "58f8d9ceb62d4f7c6973868df582f8d31b2806ef8e24e535454b4c6d0c5765f6"
+  },
+  "sourceMaps": {
+    "path": "/home/legolas/rook2-experiments/packed-priority-records-source-20261104-01/source-maps.json",
+    "sha256": "7f3490b978694de5bc25466910f8ad2bbfc22f9bdfb1fb89e1f33d960055487e",
+    "scope": "All baseline and candidate Cargo.toml, Cargo.lock and src file hashes; no binary/profile/Git inputs"
+  },
+  "sourceFileCounts": {
+    "baseline": 76,
+    "candidate": 77,
+    "unchanged": 75,
+    "changed": 1,
+    "added": 1,
+    "removed": 0
+  },
+  "changedFiles": {
+    "src/tactical.rs": {
+      "before": "22fb473a0c3288a1ce392833e1dd09749bc77d795d3b697ba1071f21b58d3d4d",
+      "after": "ed497cf52beff2c6fcea26267c7c0e550ca5fb665b810e83164477a0fbb80d64"
+    }
+  },
+  "addedFiles": {
+    "src/tactical/packed_priority_record_tests.rs": "27555c862bb6fdabddc2abf1d262b5b5b86540442f0b99f758749a61b491ae3b"
+  },
+  "cargoInputs": {
+    "Cargo.lock": "d34b5888f77c0319fb614ba5701a4a1177af31b803054ad3a8251926ba237c97",
+    "Cargo.toml": "58b792d82bb129a823ea3c96bc6aec53e3ba370c0290a418e945439fcbc38523"
+  },
+  "sourcePatch": {
+    "path": "/home/legolas/rook2-multicore/experiments/multicore-feasibility/packed-priority-records/source.patch",
+    "sha256": "382606777439f24bd0bf71a304b3d0994ab16341f5863b3adcf71f4dd938f5c9"
+  },
+  "sourceProof": {
+    "path": "/home/legolas/rook2-multicore/experiments/multicore-feasibility/packed-priority-records/source-proof.md",
+    "sha256": "5284801f3108de4f12e4b36004afcc99559a2f632ad725dd8bd1686d855ea76e"
+  },
+  "fixedRepresentation": {
+    "field": "OrderingScratch.records: [u64; MOVE_CAPACITY]",
+    "capacity": 512,
+    "baselinePayloadBytes": 3072,
+    "candidatePayloadBytes": 4096,
+    "payloadDeltaBytes": 1024,
+    "baselineX86_64AlignmentBytes": 4,
+    "candidateX86_64AlignmentBytes": 8,
+    "priorityBits": "full u32 in bits32..63",
+    "moveBits": "all u16 in bits0..15",
+    "unusedBits": "bits16..31 zero",
+    "comparison": "strict high32 priority only; exact gaps6 then1",
+    "lowPrefix": "same array prefix; Move only; priority discarded",
+    "finalOutput": "two unpack loops replace two Move slice copies"
+  },
+  "canonicalPaired76CompilerMapExact": true,
+  "publicPrioritySequenceLiteralEqual": true,
+  "existingTacticalTestsLiteralEqual": true,
+  "singleProductionLoopAndPriorityCallbackCallsite": true,
+  "newTestDeclarations": [
+    "tactical::packed_priority_record_tests::packed_order_by_matches_prescribed_partition_and_permutation"
+  ],
+  "preservedExactTestSelectors": [
+    "tactical::tests::priority_permutation_matches_definition_for_ternary_and_long_sequences",
+    "tactical::tests::pinned_captures_remain_and_quiet_discovered_checks_are_excluded",
+    "tactical::tests::promotions_are_queen_only_quiet_before_captures_without_quiet_king_or_double_push",
+    "tactical::tests::black_ep_and_pawn_check_prefixes_use_higher_file_first",
+    "tactical::tests::capture_preferences_use_strict_thresholds_original_attacker_and_wrapping",
+    "tactical::tests::preferred_reverse_and_low_partition_preserve_exact_shared_evasion_order",
+    "tactical::tests::slider_direct_check_uses_projected_source_and_capture_set_is_pseudo_legal"
+  ],
+  "prospectiveTests": [
+    {
+      "label": "single independent actual-order_by property/control group; default",
+      "argv": [
+        "cargo",
+        "test",
+        "--lib",
+        "tactical::packed_priority_record_tests::packed_order_by_matches_prescribed_partition_and_permutation",
+        "--",
+        "--exact"
+      ],
+      "cwd": "/home/legolas/rook2-experiments/workspaces/packed-priority-records-20261104-01",
+      "expectedTests": [
+        "tactical::packed_priority_record_tests::packed_order_by_matches_prescribed_partition_and_permutation"
+      ],
+      "expectedCount": 1
+    },
+    {
+      "label": "same group with existing branch-transactions feature",
+      "argv": [
+        "cargo",
+        "test",
+        "--lib",
+        "--features",
+        "branch-transactions",
+        "tactical::packed_priority_record_tests::packed_order_by_matches_prescribed_partition_and_permutation",
+        "--",
+        "--exact"
+      ],
+      "cwd": "/home/legolas/rook2-experiments/workspaces/packed-priority-records-20261104-01",
+      "expectedTests": [
+        "tactical::packed_priority_record_tests::packed_order_by_matches_prescribed_partition_and_permutation"
+      ],
+      "expectedCount": 1
+    }
+  ],
+  "prospectiveTestCoverage": [
+    "independent prescribed modulo-six-class then stable-final permutation",
+    "preferred reverse and stable low0/1 transform",
+    "callback original order/count including duplicate Move payloads",
+    "all valid lengths0..512 and full array/tail equality",
+    "ties and unsigned u32 extremes",
+    "every16-bit Move payload in bounded512-entry blocks",
+    "scratch reuse and unwind-only callback interruption/reuse"
+  ],
+  "panicControlCfg": "panic = unwind",
+  "scoreFunctionsAndMapAuthorityUnchanged": true,
+  "canonicalSourceAndPriorArtifactsUntouched": true,
+  "newOptions": [],
+  "newFeatures": [],
+  "newWorkers": [],
+  "costRisks": [
+    "preferred record traffic8B versus6B",
+    "low record stores potentially8B versus2B",
+    "full-key extraction and compiler key-plus-record reload risk",
+    "strided Move unpack loops replacing two contiguous copies",
+    "scratch payload+1024B; actual Search layout/frame/initialization/spill effects unmeasured"
+  ],
+  "compileExecuted": false,
+  "testsExecuted": false,
+  "importsExecuted": false,
+  "rustSyntaxOrAstChecksExecuted": false,
+  "engineExecuted": false,
+  "binutilsExecuted": false,
+  "profilingExecuted": false,
+  "gitExecuted": false,
+  "laterNativeScope": "No runtime or timing selected by this checkpoint; parent selects after copy screen",
+  "modelPolicy": "Sol; normal speed requested; runtime speed setting is not exposed"
+}

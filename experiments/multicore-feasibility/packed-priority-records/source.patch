@@ -1,0 +1,229 @@
+--- a/src/tactical.rs
++++ b/src/tactical.rs
+@@ -285,6 +285,27 @@
+     }
+ }
+ 
++// The public parallel-slice owner remains unchanged. Preferred records use its
++// same two passes, comparing only the full priority in each record's high half.
++fn priority_record_sequence(records: &mut [u64]) {
++    for gap in [6, 1] {
++        for index in gap..records.len() {
++            let record = records[index];
++            let priority = (record >> 32) as u32;
++            let mut cursor = index;
++            while cursor >= gap {
++                let previous = records[cursor - gap];
++                if ((previous >> 32) as u32) >= priority {
++                    break;
++                }
++                records[cursor] = previous;
++                cursor -= gap;
++            }
++            records[cursor] = record;
++        }
++    }
++}
++
+ /// Shared quiescence ranking also accepts quiet evasions and underpromotions.
+ pub fn order(
+     position: &Position,
+@@ -301,18 +322,16 @@
+     );
+ }
+ 
+-/// Reused across nodes: ordering finishes before recursion, so these arrays
+-/// have search-wide ownership rather than a freshly initialized copy per ply.
++/// Reused across nodes: ordering finishes before recursion, so this array
++/// has search-wide ownership rather than a freshly initialized copy per ply.
+ pub struct OrderingScratch {
+-    moves: [Move; MOVE_CAPACITY],
+-    priorities: [u32; MOVE_CAPACITY],
++    records: [u64; MOVE_CAPACITY],
+ }
+ 
+ impl OrderingScratch {
+     pub const fn new() -> Self {
+         Self {
+-            moves: [Move::NONE; MOVE_CAPACITY],
+-            priorities: [0; MOVE_CAPACITY],
++            records: [0; MOVE_CAPACITY],
+         }
+     }
+ }
+@@ -340,28 +359,36 @@
+     workspace: &mut OrderingScratch,
+     mut priority_for: impl FnMut(Move) -> u32,
+ ) {
+-    let scratch = &mut workspace.moves;
+-    let priorities = &mut workspace.priorities;
++    let records = &mut workspace.records;
+     let mut low = 0;
+     let mut first = MOVE_CAPACITY;
+     for &movement in list.as_slice() {
+         let priority = priority_for(movement);
+         if priority > 1 {
+             first -= 1;
+-            scratch[first] = movement;
+-            priorities[first] = priority;
++            records[first] = (u64::from(priority) << 32) | u64::from(movement.0);
+         } else {
+-            scratch[low] = movement;
++            records[low] = u64::from(movement.0);
+             low += 1;
+         }
+     }
+-    priority_sequence(&mut scratch[first..], &mut priorities[first..]);
++    priority_record_sequence(&mut records[first..]);
+     let preferred = MOVE_CAPACITY - first;
+-    list.moves[..preferred].copy_from_slice(&scratch[first..]);
+-    list.moves[preferred..preferred + low].copy_from_slice(&scratch[..low]);
++    for (movement, &record) in list.moves[..preferred].iter_mut().zip(&records[first..]) {
++        *movement = Move(record as u16);
++    }
++    for (movement, &record) in list.moves[preferred..preferred + low]
++        .iter_mut().zip(&records[..low])
++    {
++        *movement = Move(record as u16);
++    }
+ }
+ 
+ #[cfg(test)]
++#[path = "tactical/packed_priority_record_tests.rs"]
++mod packed_priority_record_tests;
++
++#[cfg(test)]
+ mod tests {
+     use super::*;
+     use crate::movegen::{generate_legal, in_check};
+--- /dev/null
++++ b/src/tactical/packed_priority_record_tests.rs
+@@ -0,0 +1,128 @@
++//! Independent controls of the actual private packed ordering consumer.
++use super::*;
++
++fn prescribed_indices(priorities: &[u32]) -> Vec<usize> {
++    let preferred: Vec<usize> = (0..priorities.len())
++        .rev().filter(|&index| priorities[index] > 1).collect();
++    let mut indices = preferred.clone();
++    // Mathematical modulo-six stable classes, not the native insertion loop.
++    for residue in 0..6 {
++        let slots: Vec<usize> = (residue..preferred.len()).step_by(6).collect();
++        let mut class: Vec<usize> = slots.iter().map(|&slot| preferred[slot]).collect();
++        class.sort_by_key(|&index| std::cmp::Reverse(priorities[index]));
++        for (&slot, index) in slots.iter().zip(class) {
++            indices[slot] = index;
++        }
++    }
++    indices.sort_by_key(|&index| std::cmp::Reverse(priorities[index]));
++    indices.extend((0..priorities.len()).filter(|&index| priorities[index] <= 1));
++    indices
++}
++
++fn input(len: usize) -> MoveList {
++    let mut list = MoveList::new();
++    for (index, movement) in list.moves.iter_mut().enumerate() {
++        *movement = Move((index as u16).wrapping_mul(4051).wrapping_add(17));
++    }
++    list.len = len;
++    list
++}
++
++fn mixed_priorities(len: usize, salt: u32) -> Vec<u32> {
++    let mut state = 0x9e37_79b9u32 ^ salt;
++    (0..len).map(|_| {
++        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++        match (state >> 16) & 7 {
++            0 => 0,
++            1 => 1,
++            2 => 2,
++            3 => u32::MAX,
++            4 => 0x8000_0000,
++            5 => 0x7fff_ffff,
++            6 => 0xffff_0001,
++            _ => state,
++        }
++    }).collect()
++}
++
++fn compare_actual(original: &MoveList, priorities: &[u32], workspace: &mut OrderingScratch) {
++    assert_eq!(priorities.len(), original.len);
++    let mut expected = original.clone();
++    for (output, index) in prescribed_indices(priorities).into_iter().enumerate() {
++        expected.moves[output] = original.moves[index];
++    }
++    let mut actual = original.clone();
++    let mut calls = Vec::new();
++    order_by(&mut actual, workspace, |movement| {
++        let index = calls.len();
++        calls.push(movement);
++        priorities[index]
++    });
++    assert_eq!(calls.as_slice(), original.as_slice());
++    assert_eq!(actual.len, original.len);
++    assert_eq!(actual.moves, expected.moves);
++    assert_eq!(&actual.moves[original.len..], &original.moves[original.len..]);
++}
++
++#[test]
++fn packed_order_by_matches_prescribed_partition_and_permutation() {
++    assert_eq!(std::mem::size_of::<OrderingScratch>(), 4096);
++    assert_eq!(std::mem::align_of::<OrderingScratch>(), std::mem::align_of::<u64>());
++    let mut workspace = OrderingScratch::new();
++
++    // Explicit tie witness after preferred reversal, with a deferred prefix/suffix.
++    let ties = [0, 3, 2, 2, 2, 2, 2, 2, 1];
++    assert_eq!(prescribed_indices(&ties), vec![1, 6, 5, 4, 3, 2, 7, 0, 8]);
++    compare_actual(&input(ties.len()), &ties, &mut workspace);
++
++    // Same workspace crosses every valid length, empty/max, all-low/all-preferred,
++    // equal priorities, unsigned extremes, and mixed partition occupancy.
++    for len in 0..=MOVE_CAPACITY {
++        let original = input(len);
++        for priorities in [
++            vec![0; len], vec![1; len], vec![2; len], mixed_priorities(len, len as u32),
++        ] {
++            compare_actual(&original, &priorities, &mut workspace);
++        }
++    }
++
++    // The callback sees duplicate opaque payloads in original order. Its ordinal,
++    // not Move identity or kind decoding, selects the prescribed full-u32 key.
++    let mut duplicates = input(9);
++    duplicates.moves[..9].copy_from_slice(&[
++        Move(0xffff), Move(0), Move(0xffff), Move(0x8000), Move(0),
++        Move(0x7fff), Move(7), Move(7), Move(0x8000),
++    ]);
++    compare_actual(&duplicates, &[0, 1, u32::MAX, 2, 2, 0x8000_0000, 1, 0, 2], &mut workspace);
++
++    // Every possible16-bit payload, including reserved kind bits, passes through
++    // the actual packed consumer in bounded512-entry blocks.
++    for base in (0..=usize::from(u16::MAX)).step_by(MOVE_CAPACITY) {
++        let mut original = input(MOVE_CAPACITY);
++        for (offset, movement) in original.moves.iter_mut().enumerate() {
++            *movement = Move((base + offset) as u16);
++        }
++        compare_actual(&original, &mixed_priorities(MOVE_CAPACITY, base as u32), &mut workspace);
++    }
++
++    #[cfg(panic = "unwind")]
++    {
++        let original = input(ties.len());
++        let mut actual = original.clone();
++        let mut calls = Vec::new();
++        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            order_by(&mut actual, &mut workspace, |movement| {
++                let index = calls.len();
++                calls.push(movement);
++                if index == 7 { panic!("callback stop before output"); }
++                ties[index]
++            });
++        }));
++        assert!(stopped.is_err());
++        assert_eq!(calls.as_slice(), &original.moves[..8]);
++        assert_eq!(actual.len, original.len);
++        assert_eq!(actual.moves, original.moves);
++        compare_actual(&input(512), &mixed_priorities(512, 17), &mut workspace);
++        compare_actual(&input(0), &[], &mut workspace);
++    }
++}
