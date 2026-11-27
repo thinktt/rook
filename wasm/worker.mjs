@@ -4,7 +4,7 @@ import { instantiate, loadModule } from './runtime.mjs';
 self.onmessage = async ({ data }) => {
   const queue = commandQueue(data.queue);
   try {
-    const runtime = instantiate(await loadModule(data.wasm), {
+    const runtime = await instantiate(await loadModule(data.wasm), {
       output: (channel, text) => self.postMessage({ channel, text }),
       poll: () => queue.take(),
     });

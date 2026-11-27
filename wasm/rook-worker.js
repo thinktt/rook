@@ -19,7 +19,7 @@ const imports = { rook: {
 
 // Fetch, compile, and instantiate then export the wasm functions
 const { module, instance } = await WebAssembly.instantiateStreaming(
-  fetch('/dist/rook.wasm'),
+  fetch(new URL('./rook.wasm', import.meta.url)),
   imports
 )
 wasm = instance.exports

@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--output',type=Path,required=True)
-p.add_argument('--wasm',type=Path,default=ROOT/'wasm/dist/rook.wasm')
+p.add_argument('--wasm',type=Path,default=ROOT/'dist/rook.wasm')
 p.add_argument('--modes',type=Path)
 p.add_argument('--cases',default='profile-03,profile-04,profile-12,profile-17,profile-35,profile-43')
 p.add_argument('--cpu',type=int,default=14)
@@ -57,7 +57,7 @@ class Host:
 default_modes={'cold':dict(flags=[],warm=0),'resident':dict(flags=[],warm=2),'eager':dict(flags=['--no-liftoff','--no-wasm-tier-up','--no-wasm-lazy-compilation'],warm=0)}
 modes=json.loads(a.modes.read_text()) if a.modes else default_modes
 (a.output/'screen.py').write_bytes(Path(__file__).read_bytes())
-source=[p for folder in [ROOT/'src',ROOT/'diagnostic/src',ROOT/'wasm/engine/src',ROOT/'wasm/diagnostic/src'] for p in folder.rglob('*.rs')]+[ROOT/'wasm/abi.rs']
+source=[p for folder in [ROOT/'src',ROOT/'diagnostic/src',ROOT/'crates/rook-wasm/src',ROOT/'crates/rook-diag-wasm/src'] for p in folder.rglob('*.rs')]+[ROOT/'crates/wasm-abi.rs']
 pins={str(f):sha(f) for f in source+[Path(c.get('wasm',a.wasm)).resolve() for c in modes.values()]+([a.modes.resolve()] if a.modes else [])+[Path('/usr/bin/node'),ROOT/'wasm/runtime.mjs',Path(__file__),ROOT/'experiments/wasm-tuning/session.mjs',ROOT/'experiments/wasm-tuning/recheck.mjs',spec/'workloads.json',spec/'replay-oracle.json',spec/'replay-check.mjs']}
 plan=dict(nodeVersion=subprocess.check_output(['node','--version'],text=True).strip(),modes=modes,cases=[c['id'] for c in cases],repeats=a.repeats,cpu=a.cpu,pins=pins,scope='Search CPU to selected-move JSON receipt; complete fresh Rust Session per search, compiled WASM retained only in resident mode. Logical quit2 projected to clean comparator exit. No chess caches retained between searches.')
 (a.output/'plan.json').write_text(json.dumps(plan,indent=2)+'\n')

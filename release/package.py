@@ -15,7 +15,20 @@ def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def prepare(build, manifest_path, version, output):
+def wasm_assets(directory):
+    names = {'rook.wasm', 'rook-diag.wasm', 'rook.js', 'rook-worker.js', 'rook-test.html'}
+    receipt = directory/'wasm-build.json'
+    records = json.loads(receipt.read_text())['artifacts']
+    if {record['file'] for record in records} != names or len(records) != len(names):
+        raise ValueError('WASM receipt does not cover the complete browser distribution')
+    for record in records:
+        asset = directory/record['file']
+        if asset.stat().st_size != record['bytes'] or sha(asset) != record['sha256']:
+            raise ValueError('WASM asset mismatch: '+asset.name)
+    return [(directory/name, name) for name in sorted(names | {receipt.name})]
+
+
+def prepare(build, manifest_path, version, output, require_wasm=False):
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?', version):
         raise ValueError('release tag must be vMAJOR.MINOR.PATCH with optional prerelease')
     manifest = json.loads(manifest_path.read_text())
@@ -48,6 +61,8 @@ def prepare(build, manifest_path, version, output):
         if Path(name).name != name or not name or name.startswith('.'):
             raise ValueError('invalid release asset name')
         checked.append((path, name))
+    if require_wasm:
+        checked.extend(wasm_assets(build/'wasm'))
     if not checked or len({n for _, n in checked}) != len(checked):
         raise ValueError('empty or duplicate release assets')
     if output.exists():
@@ -55,9 +70,13 @@ def prepare(build, manifest_path, version, output):
     output.mkdir(parents=True)
     for source, name in checked:
         shutil.copyfile(source, output/name)
-        (output/name).chmod(0o755)
+        if source.name in ('rook', 'rook-diag'):
+            (output/name).chmod(0o755)
     source_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    source_dirty = bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip())
     (output/'release.json').write_text(json.dumps(dict(version=version, sourceCommit=source_commit,
+        sourceDirty=source_dirty,
+        nativeSourceCommit=manifest.get('nativeSourceCommit') if require_wasm else source_commit,
         qualificationManifest=manifest, buildReceipts=receipts), indent=2, sort_keys=True)+'\n')
     paths = sorted(p for p in output.iterdir() if p.is_file())
     (output/'SHA256SUMS').write_text(''.join(sha(p)+'  '+p.name+'\n' for p in paths))
@@ -70,8 +89,9 @@ def main():
     p.add_argument('--manifest', type=Path, default=ROOT/'release/qualification.json')
     p.add_argument('--version', required=True)
     p.add_argument('--output', required=True, type=Path)
+    p.add_argument('--require-wasm', action='store_true')
     a = p.parse_args()
-    print(json.dumps(prepare(a.build_output, a.manifest, a.version, a.output)))
+    print(json.dumps(prepare(a.build_output, a.manifest, a.version, a.output, a.require_wasm)))
 
 
 if __name__ == '__main__':

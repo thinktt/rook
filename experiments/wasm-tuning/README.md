@@ -10,7 +10,7 @@ builds and frozen inputs are outside Git at
 Use the Rust 1.85.1 Debian compiler and matching `wasm32-unknown-unknown` standard
 library used by the original module. The control build reproduces its SHA256
 `91e4c4ab50a5bb5b73004e508ca8329ab4378bfb7fc7b7085618609077750c5e`.
-Choose a new output directory; the helper never writes `wasm/dist`:
+Choose a new output directory; the helper never writes `dist`:
 
 ```sh
 python3 experiments/wasm-tuning/build.py \

@@ -12,6 +12,8 @@ class Handler(SimpleHTTPRequestHandler):
    from urllib.parse import unquote
    name=unquote(path.removeprefix('/artifact/'))
    return profiles[name]['wasm'] if name in profiles and 'wasm' in profiles[name] else str(root/'nonexistent-benchmark-artifact')
+  if path.split('?', 1)[0] == '/rook.wasm':
+   return str(root/'dist/rook.wasm')
   return super().translate_path(path)
  def end_headers(self):
   self.send_header('Cross-Origin-Opener-Policy','same-origin');self.send_header('Cross-Origin-Embedder-Policy','require-corp');self.send_header('Cache-Control','no-store');super().end_headers()

@@ -22,6 +22,7 @@ def write(path, value):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source', type=Path, default=Path('/source'))
+    p.add_argument('--wasm-source', type=Path)
     p.add_argument('--output', type=Path, default=Path('/out'))
     p.add_argument('--variant', choices=['all', 'glibc', 'glibc-static'], default='all')
     p.add_argument('--mode', choices=['release', 'generate', 'plain'], default='release')
@@ -127,6 +128,13 @@ def main():
             rustc=version, profileSha256=profile_hash, artifacts=artifacts))
         (out/'SHA256SUMS').write_text(''.join(v['sha256']+'  '+k+'\n' for k, v in artifacts.items()))
         print(json.dumps(dict(variant=variant, artifacts={k:v['sha256'] for k,v in artifacts.items()})), flush=True)
+
+
+    if a.wasm_source:
+        subprocess.run(['python3', str(a.wasm_source/'build/wasm.py'),
+                        '--output', str(a.output/'wasm'), '--target-dir', '/build/target/wasm',
+                        '--linker', '/usr/bin/wasm-ld-19'],
+                       cwd=a.wasm_source, env=env, check=True)
 
 
 if __name__ == '__main__':

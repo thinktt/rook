@@ -167,7 +167,7 @@ try {
   server.stderr.pipe(createWriteStream(output+'/server.stderr'));
   const [urlChunk]=await timeout(once(server.stdout,'data'),10_000);summary.browserUrl=String(urlChunk).match(/http:\/\/localhost:\d+\//)[0];
   summary.node=process.version;
-  const files=[options.native,options.clock,process.execPath,resolve(options.chromium),root+'/wasm/dist/rook.wasm',
+  const files=[options.native,options.clock,process.execPath,resolve(options.chromium),root+'/dist/rook.wasm',
     ...['worker.mjs','runtime.mjs','queue.mjs','benchmark.html','serve.mjs'].map(x=>root+'/wasm/'+x),
     root+'/tools/benchmark_wasm.mjs',root+'/tools/process_clock.c',...(options.profiles?[options.profiles,...Object.values(profiles).filter(p=>p.wasm).map(p=>p.wasm)]:[]),...(options.server?[options.server]:[]),spec+'/workloads.json',spec+'/replay-oracle.json',spec+'/replay-check.mjs'];
   const pins=Object.fromEntries(files.map(p=>[resolve(p),sha(p)]));

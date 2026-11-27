@@ -56,6 +56,38 @@ class ReleaseControls(unittest.TestCase):
             self.assertEqual((self.assets/name).read_bytes(), (self.build/item['path']).read_bytes())
         subprocess.run(['sha256sum', '--check', 'SHA256SUMS'], cwd=self.assets, check=True, capture_output=True)
 
+    def browser_build(self):
+        browser = self.build/'wasm'
+        browser.mkdir()
+        names = ['rook.wasm', 'rook-diag.wasm', 'rook.js', 'rook-worker.js', 'rook-test.html']
+        records = []
+        for name in names:
+            path = browser/name
+            path.write_bytes(name.encode())
+            records.append(dict(file=name, sha256=package.sha(path), bytes=path.stat().st_size))
+        (browser/'wasm-build.json').write_text(json.dumps(dict(artifacts=records)))
+        return browser
+
+    def test_combined_release_stages_all_browser_files(self):
+        browser = self.browser_build()
+        assets = self.root/'dist'
+        self.manifest['nativeSourceCommit'] = '1'*40
+        self.save()
+        package.prepare(self.build, self.path, 'v1.0.0', assets, require_wasm=True)
+        for path in browser.iterdir():
+            self.assertEqual((assets/path.name).read_bytes(), path.read_bytes())
+        release = json.loads((assets/'release.json').read_text())
+        self.assertEqual(release['nativeSourceCommit'], '1'*40)
+        subprocess.run(['sha256sum', '--check', 'SHA256SUMS'], cwd=assets,
+                       check=True, capture_output=True)
+
+    def test_tampered_browser_asset_rejected_before_packaging(self):
+        (self.browser_build()/'rook.wasm').write_bytes(b'changed')
+        assets = self.root/'dist'
+        with self.assertRaisesRegex(ValueError, 'WASM asset mismatch'):
+            package.prepare(self.build, self.path, 'v1.0.0', assets, require_wasm=True)
+        self.assertFalse(assets.exists())
+
     def test_changed_binary_rejected_before_packaging(self):
         (self.build/'glibc/rook').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'qualified artifact mismatch'):

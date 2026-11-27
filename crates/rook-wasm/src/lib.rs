@@ -1,5 +1,5 @@
 //! Persistent ordinary engine; all search and session semantics live in rook2.
-#[path = "../../abi.rs"]
+#[path = "../../wasm-abi.rs"]
 mod abi;
 use rook2::{host::{Host, Record}, quiescence::Limits, session::{Action, Error, Session}, wire};
 use std::io;

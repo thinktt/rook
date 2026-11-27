@@ -5,7 +5,7 @@ export async function loadModule(url) {
   return WebAssembly.compileStreaming(response);
 }
 
-export function instantiate(module, { output, poll = () => null }) {
+export async function instantiate(module, { output, poll = () => null }) {
   let api;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -23,7 +23,7 @@ export function instantiate(module, { output, poll = () => null }) {
       return data.length;
     },
   } };
-  const instance = new WebAssembly.Instance(module, imports);
+  const instance = await WebAssembly.instantiate(module, imports);
   api = instance.exports;
   api.rook_init();
   return {

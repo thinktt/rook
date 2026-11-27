@@ -4,7 +4,8 @@ import { createInterface } from 'node:readline';
 import { instantiate } from '../../wasm/runtime.mjs';
 let stdout = '', stderr = '', handle;
 const send = data => process.stdout.write(JSON.stringify(data)+'\n');
-const runtime = instantiate(readFileSync(process.argv[2]), {
+const module = await WebAssembly.compile(readFileSync(process.argv[2]));
+const runtime = await instantiate(module, {
   output(channel, text) {
     if (channel === 1) {
       stdout += text;

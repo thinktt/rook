@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
+const dist = fileURLToPath(new URL('../dist/', import.meta.url));
+const browserAssets = new Set(['/rook-test.html', '/rook.js', '/rook-worker.js', '/rook.wasm', '/rook-diag.wasm']);
 const contentTypes = new Map([
   ['.html', 'text/html; charset=utf-8'],
   ['.js', 'text/javascript; charset=utf-8'],
@@ -14,7 +16,8 @@ const contentTypes = new Map([
   ['.wasm', 'application/wasm'],
 ]);
 
-export async function serve(port = 8080) {
+export async function serve(port = 8080, assetDirectory = dist) {
+  const assetRoot = resolve(assetDirectory);
   const server = createServer(async (request, response) => {
     const end = (status, headers) => {
       response.writeHead(status, headers).end();
@@ -32,9 +35,14 @@ export async function serve(port = 8080) {
     } catch {
       return end(400);
     }
-    const file = resolve(root, pathname === '/' ? 'rook-test.html' : '.' + pathname);
+    if (pathname === '/') pathname = '/rook-test.html';
+    if (pathname === '/dist/rook.wasm' || pathname === '/dist/rook-diag.wasm') {
+      pathname = pathname.slice('/dist'.length);
+    }
+    const directory = browserAssets.has(pathname) ? assetRoot : root;
+    const file = resolve(directory, '.' + pathname);
     const contentType = contentTypes.get(extname(file));
-    if (!file.startsWith(root.endsWith(sep) ? root : root + sep) || !contentType) {
+    if (!file.startsWith(directory.endsWith(sep) ? directory : directory + sep) || !contentType) {
       return end(404);
     }
 

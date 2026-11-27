@@ -1,5 +1,5 @@
 //! The existing diagnostic parser/dispatcher, with a string transport for WASM.
-#[path = "../../abi.rs"]
+#[path = "../../wasm-abi.rs"]
 mod abi;
 #[path = "../../../diagnostic/src/main.rs"]
 #[allow(dead_code)]
