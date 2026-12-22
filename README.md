@@ -1,10 +1,16 @@
 # Rook2
 
-**Multicore research resumed on 2026-11-01.** Imp2 owns the work, with
-imp2-lead as a selective architectural adviser. The
+**Multicore research closed on 2026-12-22 at the owner's request.** This branch
+preserves the integrated paired-Influence engine and completed experiment records;
+accepted main/release remains separate. The final packed-ordering experiment
+[passed numerical and compiler admission](experiments/multicore-feasibility/packed-priority-records-admission/compiler-review.md)
+but was never timed or integrated. Unfinished timing drafts are archived outside
+the repo; see [branch closeout](STATUS.md#branch-closeout--2026-12-22).
+
+Imp2 owned the work, with imp2-lead as a selective architectural adviser. The
 [successor handoff](docs/research/multicore-handoff.md) records prior experiments,
-exact retained artifacts and restart obligations. Accepted main/release remains
-separate from this research branch.
+exact retained artifacts and restart obligations. Historical experiment selections
+below do not authorize further work.
 
 **Latest research performance leader, provisional.** Paired-ray Influence
 `4c6bea27`/own profile `d5eb63bb` improves the matched 54-case search sum in

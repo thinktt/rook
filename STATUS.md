@@ -1,4 +1,25 @@
-# Research status — active, 2026-11-03
+# Research status — closed, 2026-12-22
+
+## Branch closeout — 2026-12-22
+
+The owner closed this research branch to move on to other Rook work. Preserve the
+integrated paired76 source, exact `4c6bea27` image/profile and its recorded local
+qualification. Accepted main/release remains separate. No further experiments
+are selected; historical "active", "current" and queued-work statements below
+describe their original checkpoints.
+
+The last completed native lane was packed-priority-records admission: all ten
+focused test executions, generic build and saved terminal checks passed. The
+[compiler review](experiments/multicore-feasibility/packed-priority-records-admission/compiler-review.md)
+records both the consolidated record shifts and extra workspace/unpacking costs.
+Its candidate was **never timed or integrated**; there is no speed result.
+Six unfinished timing-preparation files were copied with SHA256 verification to
+`/home/legolas/rook2-experiments/branch-closeout-20261222-01/packed-priority-records-screen/`
+and removed from this checkout. The adjacent `manifest.json` identifies every file.
+Raw evidence, binaries and profiles remain at their existing external paths.
+This closeout changes documentation only; it runs no builds, tests or benchmarks.
+
+## Preserved research checkpoints
 
 Toby resumed deterministic multicore research and assigned ownership to Imp2;
 imp2-lead is an independent adviser consulted selectively. The historical handoff
@@ -28,7 +49,7 @@ lessons, unresolved obligations and the exact point at which work stopped.
 | Preserved BMI1 result | [BMI1 own-PGO/full54](experiments/multicore-feasibility/bmi1-influence-direct-own-pgo/report.md):982 lives/audits pass; matching changes+0.084%1/+0.015%3/−0.116%4. Small mixed result, preserved without adoption. |
 | Latest kernel admission | [Paired ray geometry](experiments/multicore-feasibility/paired-influence-admission/report.md): six controls/eight owned stage waits pass; generic9eeb and emitted GOT/table/ABI review accepted separately from raw accepted=false. Detached controller direct wait is unavailable; its retirement and post-exit audit are recorded. No speed/qualification claim. |
 | Latest bounded generic result | [Paired-ray64 screen](experiments/multicore-feasibility/paired-influence-screen/report.md): new/old search median sums−1.625% at1/−2.539% at4, CPU−1.621%/−2.541%. All3 case medians lower;35/43 ranges separate,08 overlaps. All64 lives/700posts/30guards/audits pass;4idle0ticks. No full54/qualification/adoption claim. |
-| Current work | Separate cache78 [numerical/compiler admission](experiments/multicore-feasibility/demanded-influence-cache-admission/report.md) passes12 executions/all7 stages and saved parent review, exactgeneric5bc89e46. Full-key mechanism is present, with extra outlined-call/frame/copy costs; no speed claim or cache source adoption. Native resources released; timing is a separate next decision. Checked4c6/source76 remains baseline. |
+| Final work disposition | Research closed. Packed ordering passed10 focused executions and compiler admission but was never timed or integrated; unused timing drafts are archived outside Git. Checked4c6/source76 remains the retained baseline. See [final compiler review](experiments/multicore-feasibility/packed-priority-records-admission/compiler-review.md). |
 
 The first resumed [owner-thread sampler control](experiments/multicore-feasibility/owner-sampler/report.md)
 failed its1ms delivery check on synthetic work; no Rook search ran. Research is
