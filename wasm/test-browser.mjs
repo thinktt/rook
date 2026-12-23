@@ -49,33 +49,6 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(url);
-  await page.waitForFunction(() => window.worker);
-  // The minimal worker starts accepting commands after its WASM startup.
-  await page.evaluate(() => {
-    window.worker.addEventListener('message', ({ data }) => {
-      if (data.channel === 1 && data.text.startsWith('cm_parm rnd=')) {
-        window.minimalCommandAnswered = true;
-      }
-      if (data.channel === 1 && data.text.startsWith('move ')) {
-        window.minimalMove = data.text.trim();
-      }
-    });
-  });
-  await page.waitForFunction(() => {
-    if (window.minimalCommandAnswered) return true;
-    window.worker.postMessage('cm_parm rnd');
-    return false;
-  }, undefined, { polling: 100, timeout: 10_000 });
-
-  await page.evaluate(() => {
-    for (const line of ['cm_parm md=1 rnd=0', 'time 6637', 'go']) {
-      window.worker.postMessage(line);
-    }
-  });
-  const move = await page.waitForFunction(() => window.minimalMove);
-  assert.match(await move.jsonValue(), /^move [a-h][1-8][a-h][1-8][nbrq]?$/);
-  await move.dispose();
-
   const diagnostic = await openDiagnostic(page);
   const stage = { moves: 1, baseSeconds: 1, incrementSeconds: 0 };
   const requests = Array.from({ length: 100 }, (_, moveIndex) => ({

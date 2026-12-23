@@ -35,8 +35,4 @@ for crate, artifact in [('rook-wasm', 'rook.wasm'), ('rook-diag-wasm', 'rook-dia
     target = a.output/artifact
     shutil.copyfile(source, target)
     records.append(dict(file=target.name, bytes=target.stat().st_size, sha256=hashlib.sha256(target.read_bytes()).hexdigest()))
-for name in ('rook-test.html', 'rook.js', 'rook-worker.js'):
-    target = a.output/name
-    shutil.copyfile(ROOT/'wasm'/name, target)
-    records.append(dict(file=name, bytes=target.stat().st_size, sha256=hashlib.sha256(target.read_bytes()).hexdigest()))
 (a.output/'wasm-build.json').write_text(json.dumps(dict(rustc=subprocess.check_output(['rustc', '-vV'], text=True), flags=flags, artifacts=records), indent=2)+'\n')

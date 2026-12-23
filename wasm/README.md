@@ -5,9 +5,7 @@ Two modules share the Rust engine with the native build:
 - `rook.wasm`: a persistent ordinary engine for a browser worker.
 - `rook-diag.wasm`: the existing JSON diagnostic dispatcher with a string boundary.
 
-There is no JavaScript engine implementation, WASI runtime, wasm-bindgen glue or
-runtime npm dependency. The JavaScript files are ordinary ES modules. The demo and its worker scripts
-are copied to the root `dist/` directory with the two built modules.
+The distribution contains the two WASM modules and a build receipt.
 
 ## Build
 
@@ -37,23 +35,14 @@ and game state remain in the shared core. WASM is a 32-bit target; fixture passe
 are evidence of observed parity, not an assumption that pointer widths cannot
 matter.
 
-## Browser
+## Browser benchmark
 
-Serve this folder using the supplied development server:
+Start the development server and open the benchmark page:
 
 ```sh
 node wasm/serve.mjs
-# Open http://localhost:8080/
+# Open http://localhost:8080/benchmark.html
 ```
-
-The root page serves `rook-test.html`. Open the browser console and send
-`window.worker.postMessage('demo')` to run the included example, or pass a raw
-XBoard command such as `window.worker.postMessage('cm_parm rnd')`. The worker
-loads `rook.wasm` from beside `rook-worker.js` and logs engine output to the
-console. The development server serves the demo and its assets directly from
-the root `dist/` directory. The worker receives new commands between searches.
-
-### Benchmark worker
 
 `benchmark.html` uses `worker.mjs` and a SharedArrayBuffer command queue. The
 WASM engine polls that queue at search boundaries and publishes output as
@@ -76,7 +65,7 @@ and [Rust target limitations](https://doc.rust-lang.org/rustc/platform-support/w
 ## Playwright checks
 
 Install Playwright and its Chromium browser in your test environment. The script
-checks the minimal demo, benchmark worker, and diagnostic module in `dist/`.
+checks the benchmark worker and the diagnostic module in `dist/`.
 
 ```sh
 node wasm/test-browser.mjs

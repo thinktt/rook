@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
-const browserAssets = new Set(['/rook-test.html', '/rook.js', '/rook-worker.js', '/rook.wasm', '/rook-diag.wasm']);
+const browserAssets = new Set(['/rook.wasm', '/rook-diag.wasm']);
 const contentTypes = new Map([
   ['.html', 'text/html; charset=utf-8'],
   ['.js', 'text/javascript; charset=utf-8'],
@@ -35,7 +35,7 @@ export async function serve(port = 8080, assetDirectory = dist) {
     } catch {
       return end(400);
     }
-    if (pathname === '/') pathname = '/rook-test.html';
+    if (pathname === '/') return end(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (pathname === '/dist/rook.wasm' || pathname === '/dist/rook-diag.wasm') {
       pathname = pathname.slice('/dist'.length);
     }

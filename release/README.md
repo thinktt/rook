@@ -6,10 +6,10 @@ The pieces are separate and usable outside GitHub:
   `dist/` with stable names such as `rook-linux-x86_64` and `rook.wasm`.
 - `qualification.json` pins the native source revision and all four qualified
   binary hashes. The builder reads that revision from the checkout's Git
-  history. The browser assets come from the current checkout.
+  history. The two WASM modules come from the current checkout.
 - `package.py --dist` prepares a separate upload directory for a release tag.
   It checks the staged bytes, adds the version to the native filenames, and
-  writes `SHA256SUMS` and `release.json`. Browser filenames stay the same.
+  writes `SHA256SUMS` and `release.json`. WASM filenames stay the same.
 - The GitHub workflow runs on pushed `v…` tags. It builds `dist/`, stages the
   versioned files, and uploads each staged file as its own release asset.
 
