@@ -25,9 +25,13 @@ const { module, instance } = await WebAssembly.instantiateStreaming(
 wasm = instance.exports
 
 
-// create the chess engine
+// create the chess engine, rook_create accpets:
+// 0 no special behavior
+// 1 enable king_seed command
+// 2 enable fine-grained work clock values
+// 3 enable both
 wasm.rook_init()
-const engine = wasm.rook_create(0)
+const engine = wasm.rook_create(1)
 
 
 function sendCommand(commandTxt) {

@@ -2,30 +2,30 @@
 
 The pieces are separate and usable outside GitHub:
 
-- `build.py --version` runs one pinned Docker builder for the native and browser
-  artifacts, then prepares root `dist/`.
+- `build.py --distribution` runs one pinned Docker builder and writes root
+  `dist/` with stable names such as `rook-linux-x86_64` and `rook.wasm`.
 - `qualification.json` pins the native source revision and all four qualified
   binary hashes. The builder reads that revision from the checkout's Git
-  history. The browser modules and their interface files come from the current
-  release checkout.
-- `package.py` verifies the native hashes and the WASM build receipt. The
-  individual release assets include the native binaries, both WASM modules,
-  `rook-test.html`, `rook.js`, `rook-worker.js`, their build receipt,
-  `SHA256SUMS`, and `release.json` with both source revisions.
-- `.github/workflows/release.yml` runs only for pushed `v…` tags. It uploads
-  the verified files directly from `dist/`. Ordinary pushes do nothing
-  automatically.
+  history. The browser assets come from the current checkout.
+- `package.py --dist` prepares a separate upload directory for a release tag.
+  It checks the staged bytes, adds the version to the native filenames, and
+  writes `SHA256SUMS` and `release.json`. Browser filenames stay the same.
+- The GitHub workflow runs on pushed `v…` tags. It builds `dist/`, stages the
+  versioned files, and uploads each staged file as its own release asset.
 
-For a local release dry run, use fresh directories:
+Build and optionally stage a local release dry run:
 
 ```sh
-python3 release/build.py --output /tmp/rook-build --version v1.0.1-test
+python3 release/build.py --output /tmp/rook-build --distribution
 (cd dist && sha256sum --check SHA256SUMS)
+
+python3 release/package.py --dist dist --version v1.0.1-test --output /tmp/rook-assets
+(cd /tmp/rook-assets && sha256sum --check SHA256SUMS)
 ```
 
-If root `dist/` already exists, pass a fresh `--dist /tmp/rook-assets` instead.
-Without `--version`, the builder continues to run the native-only qualification
-path against the current checkout.
+The build replaces root `dist/` after verification. Use a fresh `--output`
+directory for build receipts. Without `--distribution`, the builder runs
+the native-only qualification path against the current checkout.
 
 That does not create a tag or contact GitHub. Debug information and symbols are
 retained in all binaries. The dynamic pair must match its recorded candidate

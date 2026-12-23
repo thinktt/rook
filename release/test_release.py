@@ -68,18 +68,41 @@ class ReleaseControls(unittest.TestCase):
         (browser/'wasm-build.json').write_text(json.dumps(dict(artifacts=records)))
         return browser
 
-    def test_combined_release_stages_all_browser_files(self):
-        browser = self.browser_build()
-        assets = self.root/'dist'
+    def prepare_distribution(self):
+        self.browser_build()
         self.manifest['nativeSourceCommit'] = '1'*40
         self.save()
-        package.prepare(self.build, self.path, 'v1.0.0', assets, require_wasm=True)
-        for path in browser.iterdir():
-            self.assertEqual((assets/path.name).read_bytes(), path.read_bytes())
+        dist = self.root/'dist'
+        package.prepare(self.build, self.path, None, dist, require_wasm=True)
+        return dist
+
+    def test_dist_and_release_use_same_bytes_with_different_native_names(self):
+        dist = self.prepare_distribution()
+        assets = self.root/'assets'
+        package.stage(dist, self.path, 'v1.0.0', assets)
+        for item in self.manifest['artifacts']:
+            local = item['releaseName'].replace('-{version}', '')
+            published = item['releaseName'].format(version='1.0.0')
+            self.assertFalse((dist/published).exists())
+            self.assertEqual((dist/local).read_bytes(), (assets/published).read_bytes())
+            self.assertTrue(os.access(assets/published, os.X_OK))
+        for path in (self.build/'wasm').iterdir():
+            self.assertEqual((dist/path.name).read_bytes(), (assets/path.name).read_bytes())
+        self.assertNotIn('version', json.loads((dist/'distribution.json').read_text()))
         release = json.loads((assets/'release.json').read_text())
         self.assertEqual(release['nativeSourceCommit'], '1'*40)
-        subprocess.run(['sha256sum', '--check', 'SHA256SUMS'], cwd=assets,
-                       check=True, capture_output=True)
+        self.assertEqual(release['version'], 'v1.0.0')
+        for directory in (dist, assets):
+            subprocess.run(['sha256sum', '--check', 'SHA256SUMS'], cwd=directory,
+                           check=True, capture_output=True)
+
+    def test_changed_local_native_asset_cannot_be_staged(self):
+        dist = self.prepare_distribution()
+        (dist/'rook-glibc').write_bytes(b'changed')
+        assets = self.root/'assets'
+        with self.assertRaisesRegex(ValueError, 'qualified artifact mismatch'):
+            package.stage(dist, self.path, 'v1.0.0', assets)
+        self.assertFalse(assets.exists())
 
     def test_tampered_browser_asset_rejected_before_packaging(self):
         (self.browser_build()/'rook.wasm').write_bytes(b'changed')

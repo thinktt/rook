@@ -20,14 +20,16 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Build and verify native and browser assets
+        run: python3 release/build.py --output "$RUNNER_TEMP/rook-build" --distribution
+      - name: Stage versioned release assets
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: >-
-          python3 release/build.py --output "$RUNNER_TEMP/rook-build"
-          --version "$RELEASE_TAG"
+          python3 release/package.py --dist dist --version "$RELEASE_TAG"
+          --output "$RUNNER_TEMP/rook-release"
       - name: Publish the verified assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}
-        run: bash release/publish.sh "$RELEASE_TAG" "$GITHUB_WORKSPACE/dist"
+        run: bash release/publish.sh "$RELEASE_TAG" "$RUNNER_TEMP/rook-release"

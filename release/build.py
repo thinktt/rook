@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -32,9 +33,15 @@ def build_distribution(a, command):
         subprocess.run([*command, '--mount', f'type=bind,src={source},dst=/native-source,readonly',
                         a.image, '--source', '/native-source', '--wasm-source', '/source'],
                        check=True)
-    subprocess.run(['python3', str(ROOT/'release/package.py'), '--build-output', str(a.output.resolve()),
-                    '--version', a.version, '--output', str(a.dist.resolve()), '--require-wasm'],
-                   check=True)
+    dist = a.dist.absolute()
+    dist.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.rook-dist-', dir=dist.parent) as directory:
+        staged = Path(directory)/'dist'
+        subprocess.run(['python3', str(ROOT/'release/package.py'), '--build-output', str(a.output.resolve()),
+                        '--output', str(staged), '--require-wasm'], check=True)
+        if dist.exists():
+            shutil.rmtree(dist)
+        staged.rename(dist)
 
 
 def main():
@@ -46,20 +53,19 @@ def main():
     p.add_argument('--variant', choices=['all', 'glibc', 'glibc-static'], default='all')
     p.add_argument('--mode', choices=['release', 'generate', 'plain'], default='release')
     p.add_argument('--profiles-out', type=Path)
-    p.add_argument('--version', help='build the complete distribution for this vMAJOR.MINOR.PATCH tag')
-    p.add_argument('--dist', type=Path, default=ROOT/'dist', help='fresh release asset directory')
+    p.add_argument('--distribution', action='store_true', help='build the checked native and browser distribution')
+    p.add_argument('--dist', type=Path, default=ROOT/'dist', help='distribution directory (root dist is replaced after verification)')
     p.add_argument('--cidfile', type=Path, help='optional container ID file for external supervision')
     a = p.parse_args()
     out = a.output.resolve()
     if out.exists():
         p.error('output must be a fresh external directory')
-    if a.version:
+    if a.distribution:
         if a.variant != 'all' or a.mode != 'release':
-            p.error('--version requires both qualified native variants')
-        if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?', a.version):
-            p.error('release tag must be vMAJOR.MINOR.PATCH with optional prerelease')
-        if a.dist.exists() or a.dist.resolve() == out:
-            p.error('release asset output must be a separate fresh directory')
+            p.error('--distribution requires both qualified native variants')
+        if (a.dist.is_symlink() or out.is_relative_to(a.dist.resolve())
+                or (a.dist.exists() and (a.dist.absolute() != ROOT/'dist' or not a.dist.is_dir()))):
+            p.error('use a fresh --dist directory or the repository root dist')
     if not a.skip_image_build:
         subprocess.run([a.docker, 'build', '--platform', 'linux/amd64', '-t', a.image,
                         str(ROOT/'build/linux-builder')], check=True)
@@ -72,7 +78,7 @@ def main():
                '--mount', f'type=bind,src={out},dst=/out']
     if a.cidfile:
         command += ['--cidfile', str(a.cidfile.resolve())]
-    if a.version:
+    if a.distribution:
         build_distribution(a, command)
         return
     if a.mode == 'generate':
