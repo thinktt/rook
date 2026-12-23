@@ -6,6 +6,7 @@ RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
        rustc=1.85.1+dfsg1-1+deb13u1 cargo=1.85.1+dfsg1-1+deb13u1 \
+       libstd-rust-dev-wasm32=1.85.1+dfsg1-1+deb13u1 lld-19 \
        gcc libc6-dev binutils llvm-19 python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 

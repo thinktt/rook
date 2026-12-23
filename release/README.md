@@ -2,22 +2,30 @@
 
 The pieces are separate and usable outside GitHub:
 
-- `build.py` runs the pinned Docker builder and writes the four binaries/receipts.
-- `qualification.json` records locally approved hashes, sizes and the checks
-  those exact bytes passed. No executable is committed.
-- `package.py` verifies all four bytes against that manifest before preparing
-  versioned binary assets, `SHA256SUMS` and `release.json` provenance.
-- `.github/workflows/release.yml` runs only for pushed `v…` tags. It builds,
-  verifies, then calls `publish.sh`. Ordinary pushes do nothing automatically.
+- `build.py --distribution` runs one pinned Docker builder and writes root
+  `dist/` with stable names such as `rook-linux-x86_64` and `rook.wasm`.
+- `qualification.json` pins the native source revision and all four qualified
+  binary hashes. The builder reads that revision from the checkout's Git
+  history. The two WASM modules come from the current checkout.
+- `package.py --dist` prepares a separate upload directory for a release tag.
+  It checks the staged bytes, adds the version to the native filenames, and
+  writes `SHA256SUMS` and `release.json`. WASM filenames stay the same.
+- The GitHub workflow runs on pushed `v…` tags. It builds `dist/`, stages the
+  versioned files, and uploads each staged file as its own release asset.
 
-For a local release dry run, use fresh directories outside the repository:
+Build and optionally stage a local release dry run:
 
 ```sh
-python3 release/build.py --output /tmp/rook-build
-python3 release/package.py --build-output /tmp/rook-build \
-  --version v1.0.0 --output /tmp/rook-assets
+python3 release/build.py --output /tmp/rook-build --distribution
+(cd dist && sha256sum --check SHA256SUMS)
+
+python3 release/package.py --dist dist --version v1.0.1-test --output /tmp/rook-assets
 (cd /tmp/rook-assets && sha256sum --check SHA256SUMS)
 ```
+
+The build replaces root `dist/` after verification. Use a fresh `--output`
+directory for build receipts. Without `--distribution`, the builder runs
+the native-only qualification path against the current checkout.
 
 That does not create a tag or contact GitHub. Debug information and symbols are
 retained in all binaries. The dynamic pair must match its recorded candidate
@@ -66,7 +74,7 @@ python3 -m unittest discover -s release -p 'test_*.py' -v
 actionlint .github/workflows/release.yml
 ```
 
-These check hash-tamper rejection, complete artifact coverage, checksum output
+These check native and browser asset tampering, complete artifact coverage, checksum output
 and draft/upload/publication sequencing with a local fake GitHub CLI. They never
 publish anything. Full local verification records are linked by the manifest.
 

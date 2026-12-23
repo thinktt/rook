@@ -1,11 +1,47 @@
 #!/usr/bin/env python3
 """Run the same pinned builder locally and in GitHub Actions."""
 import argparse
+import json
 import os
+import re
+import shutil
 from pathlib import Path
 import subprocess
+import tarfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def build_distribution(a, command):
+    qualification = json.loads((ROOT/'release/qualification.json').read_text())
+    commit = qualification['nativeSourceCommit']
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise ValueError('nativeSourceCommit must be a full Git commit ID')
+    paths = ['Cargo.toml', 'Cargo.lock', 'src', 'diagnostic',
+             'build/release.json', 'build/profiles']
+    with tempfile.TemporaryDirectory(prefix='rook-qualified-native-') as directory:
+        workspace = Path(directory)
+        source = workspace/'source'
+        source.mkdir()
+        archive = workspace/'native.tar'
+        with archive.open('wb') as stream:
+            subprocess.run(['git', 'archive', commit, '--', *paths], cwd=ROOT,
+                           stdout=stream, check=True)
+        with tarfile.open(archive) as stream:
+            stream.extractall(source, filter='data')
+        subprocess.run([*command, '--mount', f'type=bind,src={source},dst=/native-source,readonly',
+                        a.image, '--source', '/native-source', '--wasm-source', '/source'],
+                       check=True)
+    dist = a.dist.absolute()
+    dist.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.rook-dist-', dir=dist.parent) as directory:
+        staged = Path(directory)/'dist'
+        subprocess.run(['python3', str(ROOT/'release/package.py'), '--build-output', str(a.output.resolve()),
+                        '--output', str(staged), '--require-wasm'], check=True)
+        if dist.exists():
+            shutil.rmtree(dist)
+        staged.rename(dist)
 
 
 def main():
@@ -17,11 +53,19 @@ def main():
     p.add_argument('--variant', choices=['all', 'glibc', 'glibc-static'], default='all')
     p.add_argument('--mode', choices=['release', 'generate', 'plain'], default='release')
     p.add_argument('--profiles-out', type=Path)
+    p.add_argument('--distribution', action='store_true', help='build the checked native and browser distribution')
+    p.add_argument('--dist', type=Path, default=ROOT/'dist', help='distribution directory (root dist is replaced after verification)')
     p.add_argument('--cidfile', type=Path, help='optional container ID file for external supervision')
     a = p.parse_args()
     out = a.output.resolve()
     if out.exists():
         p.error('output must be a fresh external directory')
+    if a.distribution:
+        if a.variant != 'all' or a.mode != 'release':
+            p.error('--distribution requires both qualified native variants')
+        if (a.dist.is_symlink() or out.is_relative_to(a.dist.resolve())
+                or (a.dist.exists() and (a.dist.absolute() != ROOT/'dist' or not a.dist.is_dir()))):
+            p.error('use a fresh --dist directory or the repository root dist')
     if not a.skip_image_build:
         subprocess.run([a.docker, 'build', '--platform', 'linux/amd64', '-t', a.image,
                         str(ROOT/'build/linux-builder')], check=True)
@@ -34,6 +78,9 @@ def main():
                '--mount', f'type=bind,src={out},dst=/out']
     if a.cidfile:
         command += ['--cidfile', str(a.cidfile.resolve())]
+    if a.distribution:
+        build_distribution(a, command)
+        return
     if a.mode == 'generate':
         if not a.profiles_out or a.profiles_out.exists():
             p.error('generate requires a fresh --profiles-out directory')

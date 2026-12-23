@@ -18,14 +18,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Build the four binaries
-        run: python3 release/build.py --output "$RUNNER_TEMP/rook-build"
-      - name: Verify qualified hashes and prepare release assets
+          fetch-depth: 0
+      - name: Build and verify native and browser assets
+        run: python3 release/build.py --output "$RUNNER_TEMP/rook-build" --distribution
+      - name: Stage versioned release assets
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: >-
-          python3 release/package.py --build-output "$RUNNER_TEMP/rook-build"
-          --version "$RELEASE_TAG" --output "$RUNNER_TEMP/rook-release"
+          python3 release/package.py --dist dist --version "$RELEASE_TAG"
+          --output "$RUNNER_TEMP/rook-release"
       - name: Publish the verified assets
         env:
           GH_TOKEN: ${{ github.token }}

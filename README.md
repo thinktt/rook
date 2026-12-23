@@ -27,3 +27,9 @@ Use `--bin rook2-dev` for development commands such as `inspect`, `perft` or `se
 - [Performance ideas/results](docs/performance-experiments.md): brief historical trials and untried proposals.
 - [Evidence layout](docs/evidence-layout.md) and [historical status](STATUS-history-20261020.md): preserved checkpoints and relocated raw records.
 - [Contribution and clean-room rules](AGENTS.md).
+
+## WebAssembly
+
+The [WASM adapter](wasm/README.md) provides Playwright tests that execute the modules in Chromium. It has separate build and qualification records from the
+native release. The [release build](release/README.md) stages the native binaries
+and browser assets together in root `dist/`.
