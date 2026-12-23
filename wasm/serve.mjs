@@ -35,7 +35,7 @@ export async function serve(port = 8080, assetDirectory = dist) {
     } catch {
       return end(400);
     }
-    if (pathname === '/') return end(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (pathname === '/') pathname = '/rook-test.html';
     if (pathname === '/dist/rook.wasm' || pathname === '/dist/rook-diag.wasm') {
       pathname = pathname.slice('/dist'.length);
     }

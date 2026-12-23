@@ -35,6 +35,12 @@ and game state remain in the shared core. WASM is a 32-bit target; fixture passe
 are evidence of observed parity, not an assumption that pointer widths cannot
 matter.
 
+## Browser demo
+
+Run `node wasm/serve.mjs` and open http://localhost:8080/. The server loads
+the demo page and two wrapper scripts from `wasm/` alongside the built WASM
+module. In the browser console, run `window.worker.postMessage('demo')`.
+
 ## Browser benchmark
 
 Start the development server and open the benchmark page:
@@ -65,7 +71,7 @@ and [Rust target limitations](https://doc.rust-lang.org/rustc/platform-support/w
 ## Playwright checks
 
 Install Playwright and its Chromium browser in your test environment. The script
-checks the benchmark worker and the diagnostic module in `dist/`.
+checks the demo, benchmark worker, and diagnostic module.
 
 ```sh
 node wasm/test-browser.mjs
