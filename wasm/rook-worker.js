@@ -2,12 +2,16 @@
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
 let wasm
+let engine
+let hasStarted = false
+let pendingInput = ''
 
 // Functions provided by JavaScript to Rook
 const imports = { rook: {
-  output(channel, pointer, length) {
+  output(channelNumber, pointer, length) {
     const bytes = new Uint8Array(wasm.memory.buffer, pointer, length)
     const text = decoder.decode(bytes)
+    const channel = channelNumber === 1 ? 'engineOut' : 'engineErr'
 
     self.postMessage({ channel, text })
   },
@@ -17,24 +21,27 @@ const imports = { rook: {
 }}
 
 
-// Fetch, compile, and instantiate then export the wasm functions
-const { module, instance } = await WebAssembly.instantiateStreaming(
-  fetch(new URL('./rook.wasm', import.meta.url)),
-  imports
-)
-wasm = instance.exports
+async function start({ enableSeedCommand, enableFineWorkClock }) {
+  if (hasStarted) throw new Error('Rook has already started')
+  hasStarted = true
+
+  const { instance } = await WebAssembly.instantiateStreaming(
+    fetch(new URL('./rook.wasm', import.meta.url)),
+    imports
+  )
+  wasm = instance.exports
+
+  // Translate the named options to the flag bits expected by Rook
+  const seedFlag = enableSeedCommand ? 1 : 0
+  const workClockFlag = enableFineWorkClock ? 2 : 0
+  const flags = seedFlag | workClockFlag
+  wasm.rook_init()
+  engine = wasm.rook_create(flags)
+  self.postMessage({ channel: 'workerOut', ready: true })
+}
 
 
-// create the chess engine, rook_create accpets:
-// 0 no special behavior
-// 1 enable king_seed command
-// 2 enable fine-grained work clock values
-// 3 enable both
-wasm.rook_init()
-const engine = wasm.rook_create(1)
-
-
-function sendCommand(commandTxt) {
+function sendEngineCommand(commandTxt) {
   const command = encoder.encode(commandTxt)
   const commandPointer = wasm.rook_alloc(command.length)
 
@@ -50,13 +57,35 @@ function sendCommand(commandTxt) {
   }
 }
 
-sendCommand('xboard')
-sendCommand('post')
-sendCommand('level 0 5 0')
+function sendEngineCommands(lines) {
+  for (const line of lines) {
+    const command = line.trim()
+    if (!command) continue
+
+    const status = sendEngineCommand(command)
+    if (status === 0) continue
+    if (status === 2) {
+      self.postMessage({ channel: 'workerOut', closed: true })
+      self.close()
+      return
+    }
+    throw new Error('Rook stopped while processing an engine command')
+  }
+}
+
+
+function sendInput(chunk) {
+  const lines = (pendingInput + chunk).split('\n')
+  pendingInput = lines.pop()
+  sendEngineCommands(lines)
+}
 
 
 function demo() {
   const commandsStr = `
+  xboard
+  post
+  level 0 5 0
   cm_parm default
   cm_parm opp=86 opn=86 opb=86 opr=86 opq=86
   cm_parm myp=68 myn=86 myb=86 myr=86 myq=86
@@ -78,19 +107,40 @@ function demo() {
   go
   `
 
-  const commands = commandsStr.trim().split('\n').map(line => line.trim())
+  const commands = commandsStr.split('\n')
+  sendEngineCommands(commands)
+}
 
-  for (const command of commands) {
-    sendCommand(command)
-  }
+
+function reportError(error) {
+  self.postMessage({ channel: 'workerOut', error: error.message })
+  self.close()
 }
 
 
 self.onmessage = ({ data }) => {
-  if (data === 'demo') {
-    demo()
+  if (data?.command === 'start') {
+    start(data).catch(reportError)
     return
   }
+  if (!engine && (typeof data === 'string' || data?.command === 'demo')) {
+    throw new Error('Start Rook and wait for ready before sending engine commands')
+  }
 
-  sendCommand(data)
+  try {
+    if (typeof data === 'string') {
+      sendInput(data)
+      return
+    }
+
+    switch (data?.command) {
+      case 'demo':
+        demo()
+        return
+      default:
+        throw new Error('Unknown Rook worker command')
+    }
+  } catch (error) {
+    reportError(error)
+  }
 }

@@ -1,17 +1,23 @@
 const worker = new Worker('./rook-worker.js', { type: 'module' })
 
 worker.onmessage = ({ data }) => {
-  if (data.channel === 1) {
-    console.log(data.text)
-    return
-  }
 
-  if (data.channel === 2 && data.text.includes('KING_SEARCH_SEED')) {
-    // console.log(data.text)
-    return
-  }
+  console.log(data)
 
-  if (data.channel === 2) console.error(data.text)
+  // // a regular stdout engine logging
+  // if (data.channel === 'engineOut') {
+  //   console.log(data.text)
+  //   return
+  // }
+
+  // // hide the seed diagnostic from the demo console
+  // if (data.channel === 'engineErr' && data.text.includes('KING_SEARCH_SEED')) {
+  //   // console.log(data.text)
+  //   return
+  // }
+
+  // // any other stderr messages
+  // if (data.channel === 'engineErr') console.error(data.text)
 
 }
 
