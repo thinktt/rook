@@ -35,4 +35,7 @@ for crate, artifact in [('rook-wasm', 'rook.wasm'), ('rook-diag-wasm', 'rook-dia
     target = a.output/artifact
     shutil.copyfile(source, target)
     records.append(dict(file=target.name, bytes=target.stat().st_size, sha256=hashlib.sha256(target.read_bytes()).hexdigest()))
+worker = a.output/'rook-worker.js'
+shutil.copyfile(ROOT/'wasm'/worker.name, worker)
+records.append(dict(file=worker.name, bytes=worker.stat().st_size, sha256=hashlib.sha256(worker.read_bytes()).hexdigest()))
 (a.output/'wasm-build.json').write_text(json.dumps(dict(rustc=subprocess.check_output(['rustc', '-vV'], text=True), flags=flags, artifacts=records), indent=2)+'\n')

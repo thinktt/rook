@@ -16,11 +16,11 @@ def sha(p):
 
 
 def wasm_assets(directory):
-    names = {'rook.wasm', 'rook-diag.wasm'}
+    names = {'rook.wasm', 'rook-diag.wasm', 'rook-worker.js'}
     receipt = directory/'wasm-build.json'
     records = json.loads(receipt.read_text())['artifacts']
     if {record['file'] for record in records} != names or len(records) != len(names):
-        raise ValueError('WASM receipt does not cover the both WASM modules')
+        raise ValueError('WASM receipt does not cover both WASM modules and the worker script')
     for record in records:
         asset = directory/record['file']
         if asset.stat().st_size != record['bytes'] or sha(asset) != record['sha256']:

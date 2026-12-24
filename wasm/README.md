@@ -5,7 +5,7 @@ Two modules share the Rust engine with the native build:
 - `rook.wasm`: a persistent ordinary engine for a browser worker.
 - `rook-diag.wasm`: the existing JSON diagnostic dispatcher with a string boundary.
 
-The distribution contains the two WASM modules and a build receipt.
+The distribution contains the two WASM modules, `rook-worker.js`, and a build receipt.
 
 ## Build
 
