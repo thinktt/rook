@@ -39,7 +39,24 @@ matter.
 
 Run `node wasm/serve.mjs` and open http://localhost:8080/. The server loads
 the demo page and two wrapper scripts from `wasm/` alongside the built WASM
-module. In the browser console, run `window.worker.postMessage('demo')`.
+module. Paste this into the browser console to start Rook and run the demo
+once the worker is ready.
+
+```js
+window.worker.addEventListener('message', ({ data }) => {
+  if (data.channel === 'workerOut' && data.ready) {
+    window.worker.postMessage({ command: 'demo' })
+  }
+}, { once: true })
+
+window.worker.postMessage({
+  command: 'start',
+  enableSeedCommand: true,
+  enableFineWorkClock: true,
+})
+```
+
+The console shows the engine's analysis and final move.
 
 ## Browser benchmark
 
