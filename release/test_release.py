@@ -59,7 +59,7 @@ class ReleaseControls(unittest.TestCase):
     def browser_build(self):
         browser = self.build/'wasm'
         browser.mkdir()
-        names = ['rook.wasm', 'rook-diag.wasm']
+        names = ['rook.wasm', 'rook-diag.wasm', 'rook-worker.js']
         records = []
         for name in names:
             path = browser/name

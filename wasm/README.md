@@ -5,7 +5,7 @@ Two modules share the Rust engine with the native build:
 - `rook.wasm`: a persistent ordinary engine for a browser worker.
 - `rook-diag.wasm`: the existing JSON diagnostic dispatcher with a string boundary.
 
-The distribution contains the two WASM modules and a build receipt.
+The distribution contains the two WASM modules, `rook-worker.js`, and a build receipt.
 
 ## Build
 
@@ -34,6 +34,29 @@ native influence tests. Search, evaluation, move ordering, work-clock arithmetic
 and game state remain in the shared core. WASM is a 32-bit target; fixture passes
 are evidence of observed parity, not an assumption that pointer widths cannot
 matter.
+
+## Browser demo
+
+Run `node wasm/serve.mjs` and open http://localhost:8080/. The server loads
+the demo page and two wrapper scripts from `wasm/` alongside the built WASM
+module. Paste this into the browser console to start Rook and run the demo
+once the worker is ready.
+
+```js
+window.worker.addEventListener('message', ({ data }) => {
+  if (data.channel === 'workerOut' && data.ready) {
+    window.worker.postMessage({ command: 'demo' })
+  }
+}, { once: true })
+
+window.worker.postMessage({
+  command: 'start',
+  enableSeedCommand: true,
+  enableFineWorkClock: true,
+})
+```
+
+The console shows the engine's analysis and final move.
 
 ## Browser benchmark
 
@@ -65,7 +88,7 @@ and [Rust target limitations](https://doc.rust-lang.org/rustc/platform-support/w
 ## Playwright checks
 
 Install Playwright and its Chromium browser in your test environment. The script
-checks the benchmark worker and the diagnostic module in `dist/`.
+checks the demo, benchmark worker, and diagnostic module.
 
 ```sh
 node wasm/test-browser.mjs
