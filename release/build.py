@@ -48,8 +48,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--docker', default='docker')
-    p.add_argument('--image', default='rook-release-builder:local')
+    p.add_argument('--image', help='override the builder image tag')
     p.add_argument('--skip-image-build', action='store_true')
+    p.add_argument('--campaign', action='store_true',
+                   help='build and verify the optimized native and Wasm campaign artifacts')
     p.add_argument('--variant', choices=['all', 'glibc', 'glibc-static'], default='all')
     p.add_argument('--mode', choices=['release', 'generate', 'plain'], default='release')
     p.add_argument('--profiles-out', type=Path)
@@ -60,15 +62,20 @@ def main():
     out = a.output.resolve()
     if out.exists():
         p.error('output must be a fresh external directory')
+    if a.campaign and (a.distribution or a.mode != 'release' or a.variant != 'all' or a.profiles_out):
+        p.error('--campaign builds the optimized pair for qualification and cannot use legacy build options')
     if a.distribution:
         if a.variant != 'all' or a.mode != 'release':
             p.error('--distribution requires both qualified native variants')
         if (a.dist.is_symlink() or out.is_relative_to(a.dist.resolve())
                 or (a.dist.exists() and (a.dist.absolute() != ROOT/'dist' or not a.dist.is_dir()))):
             p.error('use a fresh --dist directory or the repository root dist')
+    builder = 'campaign-builder' if a.campaign else 'linux-builder'
+    if a.image is None:
+        a.image = 'rook-campaign-builder:local' if a.campaign else 'rook-release-builder:local'
     if not a.skip_image_build:
         subprocess.run([a.docker, 'build', '--platform', 'linux/amd64', '-t', a.image,
-                        str(ROOT/'build/linux-builder')], check=True)
+                        str(ROOT/'build'/builder)], check=True)
     out.mkdir(parents=True)
     command = [a.docker, 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none',
                '--read-only', '--user', f'{os.getuid()}:{os.getgid()}',
@@ -78,6 +85,9 @@ def main():
                '--mount', f'type=bind,src={out},dst=/out']
     if a.cidfile:
         command += ['--cidfile', str(a.cidfile.resolve())]
+    if a.campaign:
+        subprocess.run([*command, a.image], check=True)
+        return
     if a.distribution:
         build_distribution(a, command)
         return

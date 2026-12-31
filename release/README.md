@@ -41,6 +41,34 @@ No workflow creates or moves tags. Authentication, repository permissions and
 actual GitHub upload behavior require a first real GitHub run; local validation
 does not claim to exercise those services.
 
+## Optimized campaign build
+
+Use the standard release entry point with Docker to build the optimized
+x86-64 Linux engine and browser WebAssembly module.
+
+```sh
+python3 release/build.py --campaign --output /absolute/fresh/campaign-output
+```
+
+This selects the campaign container in `build/campaign-builder`. It uses
+the pinned Rust 1.99.1 and LLVM 22 toolchain, copies the verified checkout
+sources to each target's original build path inside the container, and
+runs Cargo offline with the matching profile from `build/profiles`.
+The host checkout can be anywhere. After both binaries match their
+benchmark hashes, the builder writes `rook2`, `rook.wasm`,
+`rook-worker.js`, `campaign-build.json` and `SHA256SUMS`.
+
+```sh
+cd /absolute/fresh/campaign-output
+sha256sum --check SHA256SUMS
+```
+
+These are the ordinary native and browser candidates for further
+qualification. The existing distribution and tag workflow still use
+the approved release manifest, which covers a static native build and
+the diagnostic artifacts too. Qualify and record the selected artifacts
+before switching the tagged distribution to the campaign build.
+
 ## Local qualification and profile preparation
 
 Testing is local in this version; there is no CI testing workflow. The optional
