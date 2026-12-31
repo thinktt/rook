@@ -1,4 +1,7 @@
 //! Native ordinary-search decisions. Callers own search/relation charges.
+mod pressure;
+pub(crate) use pressure::threat_if_quiet;
+
 use crate::evaluation::RootContext;
 use crate::history::{repetition_draw, SearchHistory};
 use crate::influence::{
@@ -119,6 +122,7 @@ pub fn fast_admitted(
         && depth <= adjustment
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn king_pressure(position: &Position, previous: &Influence, current: &Influence) -> bool {
     let king = position.piece_squares(position.side, PieceKind::King)[0];
     let enemy = position.side.opponent();
@@ -168,6 +172,7 @@ pub struct Threat {
     pub queries: u64,
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn material_threat(
     position: &Position,
     root: &RootContext,
@@ -242,13 +247,32 @@ pub fn frontier_estimate(
     positional: i32,
     progress: i32,
 ) -> i32 {
+    estimate_using(position, root, movement, checking, score, positional, progress, None)
+}
+
+#[inline]
+pub(crate) fn estimate_using(
+    position: &Position,
+    root: &RootContext,
+    movement: Move,
+    checking: bool,
+    score: i32,
+    positional: i32,
+    progress: i32,
+    table: Option<&mut crate::evaluation::MaterialTable>,
+) -> i32 {
     if movement.kind() != MoveKind::Ordinary || checking {
         return 10000;
     }
     if !position.board[movement.to().0 as usize].is_empty() {
         return score
-            + quiescence_policy::allowance(root, position, &movement, positional, progress);
+            + quiescence_policy::allowance_using(root, position, &movement, positional, progress, table);
     }
+    quiet_estimate(position, score, positional)
+}
+
+#[inline]
+pub(crate) fn quiet_estimate(position: &Position, score: i32, positional: i32) -> i32 {
     score
         + 30
         + if position.side == Color::White && positional < -1 {

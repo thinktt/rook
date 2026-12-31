@@ -1,4 +1,5 @@
 //! EVAL-ACTIVITY: mobility, fresh pressure marks and semantic relation work.
+pub(crate) mod coherent;
 use crate::geometry::{ATTACK_RAYS, DIRECTIONS, KNIGHT, KNIGHT_SOURCES};
 use crate::influence::{
     adjusted_relation, profile_sum, relation, Contribution, Influence, Relation,

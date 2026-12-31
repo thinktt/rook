@@ -4,6 +4,12 @@ use crate::geometry::{DIRECTIONS, KNIGHT, KNIGHT_SOURCES};
 use crate::position::Position;
 use crate::types::{Color, Move, MoveKind, Piece, PieceKind, Square};
 
+pub(crate) mod visibility;
+mod q_checks;
+pub(crate) use q_checks::QChecks;
+mod check_map;
+pub(crate) use check_map::CheckMap;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AttackBits {
     planes: [u64; 4],
@@ -65,6 +71,69 @@ const fn masks() -> Masks {
 
 static MASKS: Masks = masks();
 
+// Interior squares only, empty for unaligned pairs. One row per king.
+static BETWEEN: [[u64; 64]; 64] = {
+    let geometry = masks();
+    let mut rows = [[0; 64]; 64];
+    let mut king = 0;
+    while king < 64 {
+        let mut d = 0;
+        while d < 8 {
+            let ray = geometry.rays[king][d];
+            let mut targets = ray;
+            while targets != 0 {
+                let to = targets.trailing_zeros() as usize;
+                rows[king][to] = ray & geometry.rays[to][d ^ 1];
+                targets &= targets - 1;
+            }
+            d += 1;
+        }
+        king += 1;
+    }
+    rows
+};
+
+#[inline]
+pub(crate) fn between(king: Square, target: Square) -> u64 {
+    BETWEEN[king.0 as usize][target.0 as usize]
+}
+
+
+// Sources that could attack any adjacent destination on an empty board.
+// Each of the four unions belongs to the king's origin, not its destination.
+#[derive(Clone, Copy)]
+struct KingZone {
+    knights: u64,
+    kings: u64,
+    diagonal: u64,
+    orthogonal: u64,
+}
+
+static KING_ZONES: [KingZone; 64] = {
+    let geometry = masks();
+    let mut zones = [KingZone {
+        knights: 0,
+        kings: 0,
+        diagonal: 0,
+        orthogonal: 0,
+    }; 64];
+    let mut i = 0;
+    while i < zones.len() {
+        let mut steps = geometry.king[i];
+        while steps != 0 {
+            let to = steps.trailing_zeros() as usize;
+            steps &= steps - 1;
+            let r = &geometry.rays[to];
+            zones[i].knights |= geometry.knight[to];
+            zones[i].kings |= geometry.king[to];
+            zones[i].diagonal |= r[0] | r[1] | r[2] | r[3];
+            zones[i].orthogonal |= r[4] | r[5] | r[6] | r[7];
+        }
+        i += 1;
+    }
+    zones
+};
+
 /// Existing immutable geometry for the private coherent evaluation producer.
 /// Return references, not a copied per-source ray row or a rebuilt table.
 #[inline]
@@ -86,6 +155,28 @@ pub(crate) fn influence_knight_targets(square: Square) -> u64 {
 #[inline]
 pub(crate) fn influence_king_targets(square: Square) -> u64 {
     MASKS.king[square.0 as usize]
+}
+
+/// A line runs from the highest occupied square on its descending ray
+/// through the lowest occupant on its ascending ray, or to the end of
+/// the board on an open ray. Keep only squares on the two rays.
+#[inline]
+pub(crate) fn line(occupied: u64, up: u64, down: u64) -> u64 {
+    let upper = occupied & up;
+    // A sentinel at bit zero extends an empty descending ray to the edge.
+    let zeros = ((occupied & down) | 1).leading_zeros();
+    let interval = if cfg!(target_arch = "wasm32") {
+        // The borrow flips exactly the bits from the lower blocker
+        // through the first upper blocker inclusive, or through bit 63.
+        let lower = (1u64 << 63) >> zeros;
+        upper ^ upper.wrapping_sub(lower)
+    } else {
+        // Double the first upper bit, wrapping to zero at the edge.
+        let next = (upper & upper.wrapping_neg()) << 1;
+        let lower = 1u64 << (63 - zeros);
+        next.wrapping_sub(lower)
+    };
+    interval & (up | down)
 }
 
 impl AttackBits {
@@ -116,6 +207,7 @@ impl AttackBits {
     }
 
     /// Local supply can gather ordered lists; the Boolean kernel is identical.
+    #[cfg(test)]
     pub(crate) fn from_position(position: &Position) -> Self {
         let mut result = Self::empty();
         for side in [Color::White, Color::Black] {
@@ -137,10 +229,45 @@ impl AttackBits {
 
     #[inline]
     pub(crate) fn replace(&mut self, square: Square, old: Piece, next: Piece) {
-        let changed = old.0 ^ next.0;
+        // Each low-nibble change has a fixed all-ones mask per plane.
+        // Intersecting with the changing square toggles precisely its bits.
+        static DELTAS: [[u64; 4]; 16] = {
+            let mut out = [[0; 4]; 16];
+            let mut i = 0;
+            while i < 16 {
+                let mut bit = 0;
+                while bit < 4 {
+                    if i & (1 << bit) != 0 {
+                        out[i][bit] = u64::MAX;
+                    }
+                    bit += 1;
+                }
+                i += 1;
+            }
+            out
+        };
+        let delta = &DELTAS[((old.0 ^ next.0) & 15) as usize];
         let mask = 1u64 << square.0;
-        for bit in 0..4 {
-            self.planes[bit] ^= mask & 0u64.wrapping_sub(((changed >> bit) & 1) as u64);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            // SAFETY: the [u64; 4] arrays each hold 32 initialized
+            // bytes. These two nonoverlapping unaligned vector accesses
+            // cover exactly the two halves of each array.
+            unsafe {
+                for offset in [0usize, 2] {
+                    let ptr = self.planes.as_mut_ptr().add(offset).cast::<v128>();
+                    let change = v128_load(delta.as_ptr().add(offset).cast());
+                    let change = v128_and(change, u64x2_splat(mask));
+                    v128_store(ptr, v128_xor(v128_load(ptr), change));
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            for (plane, &bits) in self.planes.iter_mut().zip(delta) {
+                *plane ^= mask & bits;
+            }
         }
     }
 
@@ -165,70 +292,130 @@ impl AttackBits {
         let own = occupied ^ enemy;
         let diagonal = a & (b ^ c) & enemy; // Bishop3 or Queen5.
         let orthogonal = c & !b & enemy; // Rook4 or Queen5.
+        let mut aligned = (diagonal & visibility::diagonal_lines(king))
+            | (orthogonal & visibility::straight_lines(king));
         let mut pinned = 0;
-        for direction in 0..8 {
-            let ray = MASKS.rays[king.0 as usize][direction];
-            let matching = if direction < 4 { diagonal } else { orthogonal };
-            if matching & ray == 0 { continue; }
-            let blockers = occupied & ray;
-            if blockers == 0 { continue; }
-            let first = if MASKS.increasing[direction] {
-                blockers & blockers.wrapping_neg()
-            } else {
-                1u64 << (63 - blockers.leading_zeros())
-            };
-            if first & own == 0 { continue; }
-            let remaining = blockers ^ first;
-            if remaining == 0 { continue; }
-            let second = if MASKS.increasing[direction] {
-                remaining & remaining.wrapping_neg()
-            } else {
-                1u64 << (63 - remaining.leading_zeros())
-            };
-            if second & matching != 0 { pinned |= first; }
+        // A slider pins exactly when its open interval to the king
+        // contains just one occupied square, belonging to our side.
+        while aligned != 0 {
+            let source = Square(aligned.trailing_zeros() as u8);
+            aligned &= aligned - 1;
+            let blockers = occupied & between(king, source);
+            if blockers.is_power_of_two() {
+                pinned |= blockers & own;
+            }
         }
         pinned
     }
 
+    /// Return an unordered set of *all* physical attacker identities.
+    /// The semantic mailbox order is needed only to resolve the first
+    /// two checkers when the moved piece is one of three or more.
+    #[inline]
+    pub(crate) fn attackers(&self, square: Square, by: Color) -> u64 {
+        let [a, b, c, black] = self.planes;
+        let side = if by == Color::Black { black } else { !black };
+        let idx = square.0 as usize;
+        let local = ((a & !b & !c & MASKS.pawn_sources[by.index()][idx])
+            | (!a & b & !c & MASKS.knight[idx])
+            | (!a & b & c & MASKS.king[idx]))
+            & side;
+        let d = a & (b ^ c) & side;
+        let o = c & !b & side;
+        let occ = a | b | c;
+        let mut hits = local;
+        if d & visibility::diagonal_lines(square) != 0 {
+            hits |= d & visibility::diagonal(square, occ);
+        }
+        if o & visibility::straight_lines(square) != 0 {
+            hits |= o & visibility::straight(square, occ);
+        }
+        hits
+    }
+
     #[inline]
     pub(crate) fn attacked(&self, square: Square, by: Color) -> bool {
+        self.attackers(square, by) != 0
+    }
+
+    /// All unattacked neighbors of a moving king. The caller still excludes
+    /// friendly occupants and king captures. Removing the origin exposes
+    /// x-rays. A capture target participates as the inclusive end of a ray,
+    /// and no piece attacks its own square, so all targets share one view.
+    #[inline]
+    pub(crate) fn unattacked_king_steps(self, from: Square, side: Color) -> u64 {
+        self.king_steps::<false>(from, side)
+    }
+
+    /// A validated placement or its tactical projection. The moving
+    /// king cannot be an enemy attacker. Vacate only the occupancy bit,
+    /// and combine the geometric test with destination eligibility.
+    #[inline]
+    pub(crate) fn legal_king_steps(&self, from: Square, side: Color) -> u64 {
+        self.king_steps::<true>(from, side)
+    }
+
+    #[inline]
+    fn king_steps<const OWNED: bool>(mut self, from: Square, side: Color) -> u64 {
+        if !OWNED {
+            self.replace(from, Piece::new(side, PieceKind::King), Piece::EMPTY);
+        }
+        let zone = &KING_ZONES[from.0 as usize];
         let [a, b, c, black] = self.planes;
-        let color = if by == Color::Black { black } else { !black };
-        let pawns = a & !b & !c & color;
-        let knights = !a & b & !c & color;
-        let kings = !a & b & c & color;
-        let index = square.0 as usize;
-        if (pawns & MASKS.pawn_sources[by.index()][index])
-            | (knights & MASKS.knight[index])
-            | (kings & MASKS.king[index])
-            != 0
-        {
-            return true;
-        }
-        let diagonal = a & (b ^ c) & color; // Bishop3 or Queen5.
-        let orthogonal = c & !b & color; // Rook4 or Queen5.
-        if diagonal | orthogonal == 0 {
-            return false;
-        }
-        let occupied = a | b | c;
-        for direction in 0..8 {
-            let matching = if direction < 4 { diagonal } else { orthogonal };
-            let ray_mask = MASKS.rays[index][direction];
-            if matching & ray_mask == 0 {
-                continue;
+        let enemy = if side == Color::White { black } else { !black };
+        let mut occupied = a | b | c;
+        let mut targets = MASKS.king[from.0 as usize];
+        if OWNED {
+            targets &= !((occupied & !enemy) | (b & c));
+            if targets == 0 {
+                return 0;
             }
-            let on_ray = occupied & ray_mask;
-            debug_assert_ne!(on_ray, 0);
-            let first = if MASKS.increasing[direction] {
-                on_ray & on_ray.wrapping_neg()
-            } else {
-                1u64 << (63 - on_ray.leading_zeros())
-            };
-            if matching & first != 0 {
-                return true;
+            occupied &= !(1u64 << from.0);
+        }
+
+        const FILE_A: u64 = 0x0101_0101_0101_0101;
+        const FILE_H: u64 = FILE_A << 7;
+        let pawns = a & !b & !c & enemy;
+        let adjacent = ((pawns & !FILE_A) >> 1) | ((pawns & !FILE_H) << 1);
+        let mut attacked = if side == Color::White {
+            adjacent >> 8
+        } else {
+            adjacent << 8
+        };
+
+        let mut knights = !a & b & !c & enemy & zone.knights;
+        while knights != 0 {
+            attacked |= MASKS.knight[knights.trailing_zeros() as usize];
+            knights &= knights - 1;
+        }
+        if OWNED {
+            // Exactly one opposing king survives all tactical projections.
+            let king = b & c & enemy;
+            debug_assert_eq!(king.count_ones(), 1);
+            attacked |= MASKS.king[(king.trailing_zeros() & 63) as usize];
+            if targets & !attacked == 0 {
+                return 0;
+            }
+        } else {
+            let mut kings = !a & b & c & enemy & zone.kings;
+            while kings != 0 {
+                attacked |= MASKS.king[kings.trailing_zeros() as usize];
+                kings &= kings - 1;
             }
         }
-        false
+        let mut diagonal = a & (b ^ c) & enemy & zone.diagonal;
+        while diagonal != 0 {
+            let source = Square(diagonal.trailing_zeros() as u8);
+            attacked |= visibility::diagonal(source, occupied);
+            diagonal &= diagonal - 1;
+        }
+        let mut orthogonal = c & !b & enemy & zone.orthogonal;
+        while orthogonal != 0 {
+            let source = Square(orthogonal.trailing_zeros() as u8);
+            attacked |= visibility::straight(source, occupied);
+            orthogonal &= orthogonal - 1;
+        }
+        targets & !attacked
     }
 
     /// Capped geometric identities in the mailbox checker's exact order.
@@ -340,6 +527,102 @@ mod tests {
     use crate::movegen::{self, MoveList};
 
     #[test]
+    fn every_physical_attacker_matches_directional_intervals() {
+        // Include noncanonical raw tag combinations, missing kings and
+        // pre-existing checks. Check identities and multiplicity together.
+        let mut state = 0x9ff1_b753_21a0_00a7u64;
+        let mut draw = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..256 {
+            let view = AttackBits { planes: [draw(), draw(), draw(), draw()] };
+            let [a, b, c, black] = view.planes;
+            let occ = a | b | c;
+            for sq in 0..64 {
+                let source = Square(sq as u8);
+                let r = MASKS.rays[sq];
+                let diag = line(occ, r[0], r[1]) | line(occ, r[2], r[3]);
+                let cross = line(occ, r[4], r[5]) | line(occ, r[6], r[7]);
+                assert_eq!(visibility::diagonal_lines(source), r[0] | r[1] | r[2] | r[3]);
+                assert_eq!(visibility::straight_lines(source), r[4] | r[5] | r[6] | r[7]);
+                for by in [Color::White, Color::Black] {
+                    let color = if by == Color::White { !black } else { black };
+                    let expected = (a & !b & !c & MASKS.pawn_sources[by.index()][sq])
+                        | (!a & b & !c & MASKS.knight[sq])
+                        | (!a & b & c & MASKS.king[sq])
+                        | (a & (b ^ c) & diag)
+                        | (c & !b & cross);
+                    assert_eq!(view.attackers(source, by), expected & color);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn king_steps_match_mailbox_for_every_enemy_source_and_captured_target() {
+        for side in [Color::White, Color::Black] {
+            for from in (0..64).map(Square) {
+                let targets = &crate::geometry::KING_TARGETS[from.0 as usize];
+                for enemy in (0..64).map(Square).filter(|&q| q != from) {
+                    for kind in PieceKind::ALL {
+                        let mut board = [Piece::EMPTY; 64];
+                        board[from.0 as usize] = Piece::new(side, PieceKind::King);
+                        board[enemy.0 as usize] = Piece::new(side.opponent(), kind);
+                        let steps = AttackBits::from_board(&board).unattacked_king_steps(from, side);
+                        board[from.0 as usize] = Piece::EMPTY;
+                        let mut expected = 0;
+                        for &to in &targets.squares[..targets.len as usize] {
+                            let old = board[to as usize];
+                            board[to as usize] = Piece::new(side, PieceKind::King);
+                            if !movegen::attacked(&board, Square(to), side.opponent()) {
+                                expected |= 1u64 << to;
+                            }
+                            board[to as usize] = old;
+                        }
+                        assert_eq!(steps, expected, "{side:?} {from} {kind:?} {enemy}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eligible_king_steps_match_origin_removal_for_mixed_occupancy() {
+        let mut rng = 0x61fb_e0aa_7b2f_b2adu64;
+        for side in [Color::White, Color::Black] {
+            for from in (0..64).map(Square) {
+                for other in (0..64).filter(|&sq| sq != from.0) {
+                    let mut board = [Piece::EMPTY; 64];
+                    for piece in &mut board {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        if rng & 3 != 0 {
+                            continue;
+                        }
+                        let color = if rng & 4 == 0 { side } else { side.opponent() };
+                        *piece = Piece::new(color, PieceKind::ALL[((rng >> 3) % 5) as usize]);
+                    }
+                    board[from.0 as usize] = Piece::new(side, PieceKind::King);
+                    board[other as usize] = Piece::new(side.opponent(), PieceKind::King);
+                    let bits = AttackBits::from_board(&board);
+                    let geometric = bits.unattacked_king_steps(from, side);
+                    let mut allowed = 0;
+                    for (i, &piece) in board.iter().enumerate() {
+                        if piece.is_empty() || (piece.color() != side && piece.kind() != PieceKind::King) {
+                            allowed |= 1u64 << i;
+                        }
+                    }
+                    assert_eq!(bits.legal_king_steps(from, side), geometric & allowed);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_tag_replacement_matches_independent_mailbox_decode() {
         let pieces: Vec<_> = std::iter::once(Piece::EMPTY)
             .chain([Color::White, Color::Black].into_iter().flat_map(|side| {
@@ -382,7 +665,7 @@ mod tests {
             }
         }
     }
-    fn constructed(state: &mut u64) -> Position {
+    pub(super) fn constructed(state: &mut u64) -> Position {
         let mut board = [Piece::EMPTY; 64];
         for side in [Color::White, Color::Black] {
             let square = empty_square(&board, state, false);
@@ -661,6 +944,28 @@ mod tests {
             }
         }
         pins
+    }
+
+    #[test]
+    fn interior_masks_cover_exactly_the_strict_aligned_interval() {
+        for a in (0..64).map(Square) {
+            for b in (0..64).map(Square) {
+                let mut expected = 0;
+                for (df, dr) in DIRECTIONS {
+                    let mut trail = 0;
+                    let mut cursor = a;
+                    while let Some(next) = cursor.offset(df, dr) {
+                        if next == b {
+                            expected = trail;
+                            break;
+                        }
+                        trail |= 1u64 << next.0;
+                        cursor = next;
+                    }
+                }
+                assert_eq!(between(a, b), expected);
+            }
+        }
     }
 
     #[test]

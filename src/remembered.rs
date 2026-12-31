@@ -147,15 +147,37 @@ const _: () = assert!(std::mem::size_of::<Group>() == 48);
 
 pub struct RememberedTable {
     groups: Vec<Group>,
+    // On Wasm a small negative index avoids fetching many cold rows.
+    // Native search already prefetches the likely child group.
+    // A zero bit proves absence. Positive tests still require the full
+    // generation and identity, including for the recent record.
+    #[cfg(any(target_arch = "wasm32", test))]
+    summary: Vec<u64>,
     // Zero always denotes an invalid record. Reuse of a live byte value is
     // preceded by a physical clear so old identities cannot become valid.
     generation: u8,
 }
 
 impl RememberedTable {
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn summary(count: usize) -> Vec<u64> {
+        let n = count.div_ceil(64);
+        let mut out = Vec::new();
+        // Optional index. A failed reservation keeps ordinary probes.
+        if out.try_reserve_exact(n).is_ok() {
+            out.resize(n, 0);
+        }
+        out
+    }
+
     pub fn with_groups(count: usize) -> Self {
         assert!(count >= 1, "remembered table needs at least one group");
-        Self { groups: vec![Group::default(); count], generation: 1 }
+        Self {
+            groups: vec![Group::default(); count],
+            generation: 1,
+            #[cfg(any(target_arch = "wasm32", test))]
+            summary: Self::summary(count),
+        }
     }
 
     pub fn from_tts(tts: usize) -> Result<Self, String> {
@@ -163,13 +185,20 @@ impl RememberedTable {
         let mut groups = Vec::new();
         groups.try_reserve_exact(count).map_err(|e| format!("cannot allocate remembered groups: {e}"))?;
         groups.resize(count, Group::default());
-        Ok(Self { groups, generation: 1 })
+        Ok(Self {
+            groups,
+            generation: 1,
+            #[cfg(any(target_arch = "wasm32", test))]
+            summary: Self::summary(count),
+        })
     }
 
     #[inline]
     pub fn group_count(&self) -> usize { self.groups.len() }
 
     pub fn clear(&mut self) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.summary.fill(0);
         if self.generation == u8::MAX {
             self.groups.fill(Group::default());
             self.generation = 1;
@@ -189,9 +218,38 @@ impl RememberedTable {
         key as usize % self.groups.len()
     }
 
+    /// Start fetching the likely child group before creating the child.
+    /// Special moves and a new EP target can send these hints to a different
+    /// valid group. Search always derives the real index on its own.
+    #[inline]
+    pub(crate) fn prefetch_move(&self, _parent: &Position, _mv: Move) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let key = _parent.prefetch_key(_mv);
+            let group = &self.groups[key as usize % self.groups.len()];
+            let start = std::ptr::from_ref(group).cast::<i8>();
+            // SAFETY: a group is 48 initialized bytes. Both addresses are
+            // inside the same live group. SSE is baseline on x86-64.
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(start);
+                _mm_prefetch::<_MM_HINT_T0>(start.add(47));
+            }
+        }
+    }
+
     pub fn store(&mut self, store: Store) {
         let record = Record::from_store(store, self.generation);
         let group = &mut self.groups[store.query.group];
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(set) = self.summary.get_mut(store.query.group / 64) {
+            let bit = 1u64 << (store.query.group & 63);
+            if *set & bit == 0 {
+                *set |= bit;
+                group.records[0] = record;
+                return;
+            }
+        }
 
         // Only retained slots participate in the identity match. Recent may
         // duplicate an identity and is deliberately ignored during storage.
@@ -231,6 +289,12 @@ impl RememberedTable {
         let required = query.remaining_depth();
         let group = &mut self.groups[query.group];
         let mut result = ProbeResult::default();
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(&set) = self.summary.get(query.group / 64) {
+            if set & (1u64 << (query.group & 63)) == 0 {
+                return result;
+            }
+        }
         let recent = &mut group.records[RECENT];
         if recent.matches(self.generation, query.identity)
             && recent.consider(query, required, &mut result)
@@ -535,5 +599,136 @@ impl RememberedTable {
                       (r.endpoints!=0).then_some(Move(r.endpoints)),r.bound(),
                       r.flags&QUIET_CHECKED!=0,r.flags&MARKED_DEPTH!=0))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod differential {
+    use super::*;
+
+    #[derive(Default)]
+    struct OldGroup { records: [Record; 4] }
+    struct Old { groups: Vec<OldGroup>, generation: u8 }
+    impl Old {
+    pub fn store(&mut self, store: Store) {
+        let record = Record::from_store(store, self.generation);
+        let group = &mut self.groups[store.query.group];
+
+        // Only retained slots participate in the identity match. Recent may
+        // duplicate an identity and is deliberately ignored during storage.
+        if let Some(index) = group.records[..RECENT].iter()
+            .position(|r| r.matches(self.generation, record.identity))
+        {
+            if record.depth < group.records[index].depth {
+                group.records[RECENT] = record;
+            } else {
+                group.records[index] = record;
+            }
+            return;
+        }
+
+        // An empty priority is less valuable than every valid signed depth.
+        if let Some(index) = group.records[..RECENT].iter()
+            .position(|r| r.generation != self.generation)
+        {
+            group.records[index] = record;
+            group.records[RECENT] = Record::default();
+            return;
+        }
+
+        let mut least = 0;
+        for index in 1..RECENT {
+            if group.records[index].depth < group.records[least].depth { least = index; }
+        }
+        if record.depth >= group.records[least].depth {
+            group.records[RECENT] = group.records[least];
+            group.records[least] = record;
+        } else {
+            group.records[RECENT] = record;
+        }
+    }
+
+    pub fn probe(&mut self, query: Query) -> ProbeResult {
+        let required = query.remaining_depth();
+        let group = &mut self.groups[query.group];
+        let mut result = ProbeResult::default();
+        let recent = &mut group.records[RECENT];
+        if recent.matches(self.generation, query.identity)
+            && recent.consider(query, required, &mut result)
+        {
+            return result;
+        }
+        for record in &mut group.records[..RECENT] {
+            if record.matches(self.generation, query.identity) {
+                record.consider(query, required, &mut result);
+                break;
+            }
+        }
+        result
+    }
+    }
+
+    #[test]
+    fn all_slots_and_results_match_through_wrap_and_collisions() {
+        let mut current = RememberedTable::with_groups(5);
+        let mut old = Old { groups: (0..5).map(|_|OldGroup::default()).collect(), generation:1 };
+        let mut state = 0x3401b599u32;
+        for _ in 0..520 {
+            for _ in 0..160 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let group = (state >> 17) as usize % 5;
+                let identity = match (state >> 12) & 3 {
+                    0 => (state & 7).wrapping_mul(0x40001100),
+                    1 => (state & 7).wrapping_mul(0x40001101),
+                    2 => state.rotate_right(6),
+                    _ => state & 3,
+                };
+                let ply = ((state >> 8) & 63) as i32;
+                let query = Query { group, identity, ply, target: ply + ((state >> 4) & 31) as i32 - 6,
+                    lower: if state & 8 == 0 {-10} else {-9111}, upper: if state & 16 == 0 {23} else {9101} };
+                assert_eq!(current.probe(query),old.probe(query));
+                if state & (1<<15) != 0 {
+                    let record=Store {query, score: [0,21,100,-25,9900,-9950,9100,-9100][(state >> 24) as usize & 7],
+                        move_hint: Some(Move(state as u16)), quiet_mate_checked:state & (1<<29)!=0,
+                        mark_depth:state & (1<<30)!=0};
+                    current.store(record);
+                    old.store(record);
+                }
+                let group_now = &current.groups[group];
+                for (slot,r) in group_now.records.iter().zip(&old.groups[group].records) {
+                    let view=|a:&Record| (a.generation == old.generation).then_some((a.identity,a.score,a.depth,a.endpoints,a.flags));
+                    assert_eq!(view(slot),view(r));
+                }
+            }
+            current.clear();
+            if old.generation == u8::MAX {
+                for g in &mut old.groups { *g = OldGroup::default(); }
+                old.generation = 1;
+            } else {old.generation+=1;}
+        }
+    }
+}
+
+#[test]
+fn absent_filter_and_evicted_recent_still_match() {
+    let mut a = RememberedTable::with_groups(67);
+    let mut b = RememberedTable::with_groups(67);
+    b.summary.clear();
+    for step in 0..24 {
+        for group in [0, 63, 64, 66, 32, 14, 49] {
+            for id in [0, 1, 2, 3, 4, 5, 8, 16, 0, 32, 0xffff_ffff, 32, 33, 37, 2, 1] {
+                let q=Query {group, identity:id, ply:step, target:step * 2, lower:-50, upper:50};
+                assert_eq!(a.probe(q),b.probe(q));
+                let store=Store {query:q, score:if step % 3 == 0 {9500} else {27}, move_hint:None, quiet_mate_checked:true, mark_depth:true};
+                a.store(store);
+                b.store(store);
+                for who in [id, 0, 1, 2, 3, 32, 37, 0xffff_ffff] {
+                    let ask=Query{identity:who,..q};
+                    assert_eq!(a.probe(ask),b.probe(ask));
+                    assert_eq!(a.test_matching_records(group,who),b.test_matching_records(group,who));
+                }
+            }
+        }
+        if step%6==5 {a.clear();b.clear();}
     }
 }

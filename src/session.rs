@@ -719,6 +719,54 @@ mod tests {
     }
 
     #[test]
+    fn repeated_live_polls_preserve_status_work_and_permission_lifetime() {
+        use crate::host::{Command, Host, Record};
+        struct Script {
+            stop: Command,
+            polls: u8,
+            records: Vec<Record>,
+        }
+        impl Host for Script {
+            fn command(&mut self) -> std::io::Result<Option<Command>> {
+                self.polls += 1;
+                Ok(Some(if self.polls == 1 { Command::Status } else { self.stop }))
+            }
+            fn publish(&mut self, record: Record) -> std::io::Result<()> {
+                self.records.push(record);
+                Ok(())
+            }
+        }
+        fn exercise<const D: bool>() -> Vec<(Vec<Record>, Work)> {
+            let mut session = Session::<D>::default();
+            for cmd in ["level 0 5 0", "time 18100", "cm_parm rnd=0 md=20 tts=65536"] {
+                session.idle(cmd).unwrap();
+            }
+            let initial = session.position();
+            let mut transcript = Vec::new();
+            for stop in [Command::Abort, Command::Finish] {
+                let script = Script { stop, polls: 0, records: Vec::new() };
+                let (result, script) = session.go_live(
+                    script, 0, Limits { nodes: Some(100_000) }, 20, false,
+                );
+                let outcome = result.unwrap().outcome;
+                assert_eq!(script.polls, 2);
+                assert_eq!(outcome.stop.work.charged_search_units, 8192);
+                assert!(matches!(&script.records[0], Record::Status(s) if s.search_id == 4096));
+                if stop == Command::Abort {
+                    assert_eq!(outcome.stop.reason, "abort");
+                    assert_eq!(session.position(), initial);
+                } else {
+                    assert_eq!(outcome.stop.reason, "host");
+                }
+                assert!(!session.search.as_ref().unwrap().geometry_permission());
+                transcript.push((script.records, outcome.stop.work));
+            }
+            transcript
+        }
+        assert_eq!(exercise::<false>(), exercise::<true>());
+    }
+
+    #[test]
     fn active_time_command_preserves_allowance_then_abort_keeps_history_and_force_mode() {
         use crate::host::{Command, Host, Record};
         use std::collections::VecDeque;

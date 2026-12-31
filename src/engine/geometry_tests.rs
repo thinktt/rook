@@ -200,3 +200,41 @@ fn experiment37_native_root_lifetime_stops_errors_and_host_transfer() {
     let (saved, _) = active.map_host(NoHost);
     assert!(!saved.geometry_permission());
 }
+
+#[test]
+fn recursive_permission_is_rebound_after_scalar_search_and_stop() {
+    fn check<const D: bool>() {
+        let p = position();
+        let mut rejected = p;
+        rejected.starting_units ^= 1;
+        assert!(rejected.validate().is_err());
+        let create = || {
+            let mut search = Search::<D>::new(&p);
+            search.config.tts_bytes = 65536;
+            search
+        };
+        let mut reused = create();
+        for input in [p, rejected, p] {
+            let mut history = SearchHistory::new(&input);
+            let before = coherent_build_count();
+            assert!(matches!(
+                reused.run_iterations(input, &mut history, 3, Limits { nodes: Some(37) }),
+                Err(ordinary::Error::Stopped(Stopped::NodeLimit(37)))
+            ));
+            assert_eq!(coherent_build_count() > before, input == p);
+            assert!(!reused.geometry_permission());
+            assert!(history.search_path().is_empty());
+            let before = coherent_build_count();
+            let actual = reused.run_iterations(input, &mut history, 3, Limits::default()).unwrap();
+            assert_eq!(coherent_build_count() > before, input == p);
+            assert!(!reused.geometry_permission());
+            assert!(history.search_path().is_empty());
+            let expected = create().run_iterations(
+                input, &mut SearchHistory::new(&input), 3, Limits::default(),
+            ).unwrap();
+            assert_eq!((actual.score, actual.pv, actual.work), (expected.score, expected.pv, expected.work));
+        }
+    }
+    check::<false>();
+    check::<true>();
+}

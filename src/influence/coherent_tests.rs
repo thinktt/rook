@@ -124,6 +124,7 @@ fn check(position: &Position) {
     assert_eq!(Influence::build(position).profiles,expected,"old scalar versus independent counts");
     assert_eq!(Influence::build_coherent(position).profiles,expected,"new full128 bytes");
 }
+#[cfg(target_arch = "x86_64")]
 fn emitted<const SHIFT:i32>(previous:[u8;64],normal:u64,weak:u64) {
     assert_eq!(normal & weak,0);
     let actual=coherent::emit_for_test::<SHIFT>(previous,normal,weak);
@@ -133,6 +134,7 @@ fn emitted<const SHIFT:i32>(previous:[u8;64],normal:u64,weak:u64) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn experiment37_emission_all_fragment_lanes_previous_bytes_and_wrap() {
     for fragment in 0..=255u16 { for chunk in 0..8 {
@@ -364,4 +366,129 @@ fn experiment43_public_and_supplied_maps_keep_their_original_authority() {
     let mut scratch = None;
     assert_eq!(evaluator.ensure_influence(&stale,&mut scratch).profiles,map_ref(&stale));
     assert_eq!(coherent_build_count(),before+1);
+}
+
+#[test]
+fn single_queen_suffixes_and_carries_match_both_orientations() {
+    use PieceKind::*;
+    let cases: &[(&[(&str, PieceKind)], &str, u8)] = &[
+        // Both rooks weaken beyond the queen, with one more unit from the king.
+        (&[("a4", Rook), ("b4", Rook), ("c4", Queen), ("f5", King)], "f4", 5),
+        // The weak bishop and queen each reach one square past d4.
+        // A king, two normal rooks and a pawn attack the same square.
+        (&[("a1", Bishop), ("c3", Queen), ("d4", Pawn), ("e2", Rook),
+           ("h5", Rook), ("f6", King)], "e5", 76),
+        // The bishop reaches the queen as the last extra target.
+        (&[("a1", Bishop), ("b2", Pawn), ("c3", Queen), ("h1", King)], "d4", 2),
+        // Conversely, only the queen reaches the bishop by pawn extension.
+        (&[("e5", Bishop), ("d4", Pawn), ("c3", Queen), ("h1", King)], "b2", 2),
+        // A full minor digit and both pawn sources, with no queen.
+        (&[("a1", Bishop), ("f3", Knight), ("c6", Knight), ("c3", Pawn),
+           ("e3", Pawn), ("f1", Bishop), ("h1", King)], "d4", 176),
+    ];
+    for &(pieces, target, code) in cases {
+        for side in [Color::White, Color::Black] {
+            let orient = |at: &str| usize::from(sq(at).0) ^ (side.index() * 56);
+            let mut board = [Piece::EMPTY; 64];
+            for &(name, kind) in pieces {
+                board[orient(name)] = Piece::new(side, kind);
+            }
+            let p = placement(board);
+            check(&p);
+            assert_eq!(Influence::build_coherent(&p).profiles[side.index()][orient(target)], code);
+        }
+    }
+}
+
+#[test]
+fn normalized_rows_match_the_mailbox_across_inventory_bounds() {
+    use PieceKind::*;
+    let mut seed = 0x9851_c2d4_9589_8625u64;
+    let mut draw = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for case in 0..1024 {
+        let mut board = [Piece::EMPTY; 64];
+        for side in [Color::White, Color::Black] {
+            let optional = [Knight, Bishop, Rook, Queen][(case / 4 + side.index()) & 3];
+            let pieces = [Bishop, Bishop, Knight, Knight, Rook, Rook, Queen, optional];
+            for (i, kind) in pieces.into_iter().enumerate() {
+                if i == 7 && case % 4 != 0 { continue; }
+                if case % 4 == 2 && draw() & 1 == 0 { continue; }
+                let mut t = draw() as usize & 63;
+                while !board[t].is_empty() || (i < 2 && ((t ^ (t >> 3)) & 1) != i) {
+                    t = (t + 1) & 63;
+                }
+                board[t] = Piece::new(side, kind);
+            }
+            for _ in 0..(draw() & 7) {
+                let mut t = 8 + draw() as usize % 48;
+                while !board[t].is_empty() { t = 8 + (t - 7) % 48; }
+                board[t] = Piece::new(side, Pawn);
+            }
+        }
+        let p = placement(board);
+        p.validate().unwrap();
+        let independent = Influence::build_board(&p.board);
+        let mut rows = [[!0; 8]; 2];
+        assert_eq!(coherent::build_with_planes(&p, Some(&mut rows)), independent);
+        for (row, bytes) in rows.iter().zip(independent.profiles) {
+            for (t, expected) in bytes.into_iter().enumerate() {
+                let actual = row.iter().enumerate().fold(0u8, |byte, (bit, mask)| {
+                    byte | ((((mask >> t) & 1) as u8) << bit)
+                });
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn all_promotions_then_recapture_restore_slider_inventory() {
+    use crate::evaluator::{Evaluator, Node};
+    use crate::movegen::{generate_legal, in_check, MoveList};
+    use PieceKind::*;
+    let root = Position::from_fen("1r5k/P7/2B5/8/8/8/8/KRNRNQ2 w - - 0 1").unwrap();
+    for promotion in [Knight, Bishop, Rook, Queen] {
+        let mut actual = Evaluator::<false>::new(&root);
+        let mut direct = Evaluator::<false>::new(&root);
+        actual.begin_search(&root);
+        direct.begin_search(&root);
+        let mut a = Node::root(root, &actual.root);
+        let mut b = a;
+        for ply in 0..=2 {
+            let p = a.position;
+            p.validate().unwrap();
+            check(&p);
+            let scalar = Influence::build_board(&p.board);
+            let mut rows = [[!0; 8]; 2];
+            assert_eq!(coherent::build_with_planes(&p, Some(&mut rows)), scalar);
+            for (bits, bytes) in rows.iter().zip(scalar.profiles) {
+                for (square, byte) in bytes.into_iter().enumerate() {
+                    for (bit, mask) in bits.iter().enumerate() {
+                        assert_eq!((mask >> square) & 1, u64::from((byte >> bit) & 1));
+                    }
+                }
+            }
+            let checked = in_check(&p, p.side);
+            let mut generated = None;
+            let x = actual.full_from_scratch(&mut a, &mut generated, checked, true);
+            let y = direct.full(&mut b, &scalar, checked);
+            assert_eq!(generated, Some(scalar));
+            assert_eq!((a, x, actual.stats), (b, y, direct.stats));
+            if ply == 2 { break; }
+            let mut moves = MoveList::new();
+            generate_legal(&p, &mut moves);
+            let (from, tag) = if ply == 0 { ("a7", MoveKind::Promotion(promotion)) }
+                              else { ("b8", MoveKind::Ordinary) };
+            let mv = *moves.as_slice().iter().find(|m| {
+                m.from() == sq(from) && m.to() == sq("a8") && m.kind() == tag
+            }).unwrap();
+            a = a.child(&actual.root, mv);
+            b = b.child(&direct.root, mv);
+        }
+    }
 }

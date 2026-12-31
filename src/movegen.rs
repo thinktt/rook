@@ -3,9 +3,15 @@
 //! Legality projects placement for geometric safety. Chronology, fingerprints and evaluation
 //! state are updated only when a caller actually plays an admitted move.
 
-use crate::geometry::{ATTACK_RAYS, DIRECTIONS, KNIGHT, KNIGHT_SOURCES};
+use crate::geometry::{ATTACK_RAYS, DIRECTIONS, KING_TARGETS, KNIGHT, KNIGHT_SOURCES};
 use crate::position::Position;
 use crate::types::{Color, Move, MoveKind, Piece, PieceKind, Square};
+
+mod packed;
+pub(crate) mod contacts;
+mod evasions;
+mod pawn_moves;
+pub(crate) mod projected_replies;
 
 pub const MOVE_CAPACITY: usize = 512;
 
@@ -138,6 +144,12 @@ pub fn in_check(position: &Position, side: Color) -> bool {
     position.attack_view().attacked(king, side.opponent())
 }
 
+#[inline]
+pub(crate) fn in_check_for_search(position: &Position, coherent: bool) -> bool {
+    let king = position.king_for_search(position.side, coherent);
+    position.attack_view().attacked(king, position.side.opponent())
+}
+
 /// Semantic current-side classification, saturated at two checkers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckClassification { None, Single, Double }
@@ -154,6 +166,7 @@ pub fn check_classification(position: &Position) -> CheckClassification {
 /// Project just the fields needed for geometric king safety, not a semantic
 /// Position transition. The caller has checked destination and special geometry.
 #[inline]
+#[cfg(test)]
 pub(crate) fn projected_board(position: &Position, mv: Move) -> [Piece; 64] {
     let mut board = position.board;
     let from = mv.from();
@@ -227,14 +240,40 @@ fn legal_after(position: &Position, mv: Move, king: Square) -> bool {
 
 /// Q supplies its one projected tag-plane view. Preserve the mailbox owner's
 /// exact first-two order: a moved-to third route does not enable the bypass.
+#[inline]
+pub(crate) fn projected_checks(
+    projected: &crate::attacks::AttackBits,
+    king: Square,
+    by: Color,
+    moved_to: Square,
+) -> (bool, bool, Option<Square>) {
+    let hits = projected.attackers(king, by);
+    if hits == 0 {
+        return (false, false, None);
+    }
+    let rest = hits & (hits - 1);
+    if rest == 0 {
+        return (true, false, Some(Square(hits.trailing_zeros() as u8)));
+    }
+    let moved = hits & (1u64 << moved_to.0) != 0;
+    let double = moved
+        && (rest & (rest - 1) == 0
+            || projected
+                .ordered_attackers::<2>(king, by)
+                .0
+                .contains(&moved_to));
+    (true, double, None)
+}
+
+#[cfg(test)]
 pub(crate) fn check_routes_bits(
     projected: &crate::attacks::AttackBits,
     king: Square,
     by: Color,
     moved_to: Square,
 ) -> (bool, bool) {
-    let (squares, len) = projected.ordered_attackers::<2>(king, by);
-    (len != 0, len == 2 && squares.contains(&moved_to))
+    let (checking, bypass, _) = projected_checks(projected, king, by, moved_to);
+    (checking, bypass)
 }
 
 #[cfg(test)]
@@ -283,19 +322,7 @@ impl GenerationSafety {
         let mut evasion_destinations = 0;
         if checkers.len == 1 {
             let checker = checkers.squares[0];
-            evasion_destinations = 1u64 << checker.0;
-            let df = checker.file() as i8 - king.file() as i8;
-            let dr = checker.rank() as i8 - king.rank() as i8;
-            if df == 0 || dr == 0 || df.abs() == dr.abs() {
-                let mut cursor = king.offset(df.signum(), dr.signum());
-                while let Some(square) = cursor {
-                    if square == checker {
-                        break;
-                    }
-                    evasion_destinations |= 1u64 << square.0;
-                    cursor = square.offset(df.signum(), dr.signum());
-                }
-            }
+            evasion_destinations = (1u64 << checker.0) | crate::attacks::between(king, checker);
         }
         let mut pinned = 0;
         let enemy = position.side.opponent();
@@ -536,6 +563,43 @@ fn pawns<const LIMIT: usize>(position: &Position, list: &mut MoveList, safety: &
     }
 }
 
+fn king_steps<const LIMIT: usize>(
+    position: &Position,
+    list: &mut MoveList,
+    safety: &GenerationSafety,
+) {
+    let from = safety.king;
+    let side = position.side;
+    // Public callers can supply inconsistent lists. Preserve how the
+    // general path handles an unexpected origin or additional kings.
+    if position.counts[side.index()][PieceKind::King.index()] != 1
+        || position.board[from.0 as usize] != Piece::new(side, PieceKind::King)
+    {
+        return pieces::<LIMIT>(position, list, safety, PieceKind::King);
+    }
+    #[cfg(test)]
+    if FORCE_PROJECTION.with(|forced| forced.get()) {
+        return pieces::<LIMIT>(position, list, safety, PieceKind::King);
+    }
+
+    let safe = position.attack_view().unattacked_king_steps(from, side);
+    let targets = &KING_TARGETS[from.0 as usize];
+    for &index in &targets.squares[..targets.len as usize] {
+        let to = Square(index & 63);
+        // Keep mailbox eligibility and its order, even with stale planes.
+        let victim = position.board[to.0 as usize];
+        if !victim.is_empty() && (victim.color() == side || victim.kind() == PieceKind::King) {
+            continue;
+        }
+        if safe & (1u64 << to.0) != 0 {
+            list.push(Move::new(from, to, MoveKind::Ordinary));
+            if list.len >= LIMIT {
+                return;
+            }
+        }
+    }
+}
+
 fn pieces<const LIMIT: usize>(
     position: &Position,
     list: &mut MoveList,
@@ -632,23 +696,43 @@ fn single_check_pawn_prefix(
 /// Complete legal root/non-root base order, including search-specific prefixes.
 /// This does not apply ordinary learned/hash/capture ranking.
 pub fn generate_legal(position: &Position, list: &mut MoveList) {
-    generate_bounded::<MOVE_CAPACITY>(position, list);
+    generate_bounded::<MOVE_CAPACITY>(position, list, None);
 }
 
 /// Return min(2, legal reply count), stopping as soon as the predicate is known.
 /// A result below two also leaves the complete reply list available to reuse.
 pub(crate) fn legal_replies_up_to_two(position: &Position, list: &mut MoveList) -> usize {
-    generate_bounded::<2>(position, list);
+    generate_bounded::<2>(position, list, None);
     list.len
 }
 
-fn generate_bounded<const LIMIT: usize>(position: &Position, list: &mut MoveList) {
+/// Caller owns a coherent search position and the known in-check flag.
+pub(crate) fn generate_known(position: &Position, list: &mut MoveList, checked: bool) {
+    generate_bounded::<MOVE_CAPACITY>(position, list, Some(checked));
+}
+
+fn generate_bounded<const LIMIT: usize>(
+    position: &Position,
+    list: &mut MoveList,
+    checked: Option<bool>,
+) {
     list.clear();
-    let king = position.piece_squares(position.side, PieceKind::King)[0];
-    let (squares, len) = position
-        .attack_view()
-        .ordered_attackers::<2>(king, position.side.opponent());
-    let checkers = Checkers { squares, len };
+    let king = position.king_for_search(position.side, checked.is_some());
+    let hits = if checked == Some(false) {
+        0
+    } else {
+        position
+            .attack_view()
+            .attackers(king, position.side.opponent())
+    };
+    let len = usize::from(hits != 0) + usize::from(hits & hits.wrapping_sub(1) != 0);
+    let checkers = Checkers {
+        squares: [
+            Square((hits | 1u64 << 63).trailing_zeros() as u8),
+            Square(0),
+        ],
+        len,
+    };
     en_passant_prefix::<LIMIT>(position, list, king);
     if list.len >= LIMIT {
         return;
@@ -658,17 +742,28 @@ fn generate_bounded<const LIMIT: usize>(position: &Position, list: &mut MoveList
         return;
     }
     let safety = GenerationSafety::new(position, king, checkers);
+    // Only validated search descendants can use the reverse inventory.
+    // Public and bounded callers keep the mailbox walk.
+    if LIMIT == MOVE_CAPACITY && checked.is_some() && safety.checked {
+        evasions::nonking(position, list, &safety, checkers);
+        packed::king(position, king, list);
+        return;
+    }
     // The capped predicate discards its witnesses once two replies exist.
     // Keep complete generation in its observable order, including the EP prefix.
     let king_early = LIMIT == 2 && checkers.len != 0;
     if king_early {
-        pieces::<LIMIT>(position, list, &safety, PieceKind::King);
+        king_steps::<LIMIT>(position, list, &safety);
         if list.len >= LIMIT {
             return;
         }
     }
     let pawn_start = list.len;
-    pawns::<LIMIT>(position, list, &safety);
+    if LIMIT != MOVE_CAPACITY || checked != Some(false)
+        || !pawn_moves::try_generate(position, list, &safety)
+    {
+        pawns::<LIMIT>(position, list, &safety);
+    }
     if list.len >= LIMIT {
         return;
     }
@@ -683,6 +778,11 @@ fn generate_bounded<const LIMIT: usize>(position: &Position, list: &mut MoveList
             position.side,
         );
     }
+    if LIMIT == MOVE_CAPACITY && checked == Some(false) {
+        packed::pieces(position, list, &safety);
+        packed::king(position, king, list);
+        return;
+    }
     // Do not shortcut double check to king-only here: the broader joined EP
     // transition can remove a non-pawn checker and simultaneously block a ray.
     for kind in [
@@ -690,15 +790,14 @@ fn generate_bounded<const LIMIT: usize>(position: &Position, list: &mut MoveList
         PieceKind::Bishop,
         PieceKind::Rook,
         PieceKind::Queen,
-        PieceKind::King,
     ] {
-        if king_early && kind == PieceKind::King {
-            continue;
-        }
         pieces::<LIMIT>(position, list, &safety, kind);
         if list.len >= LIMIT {
             return;
         }
+    }
+    if !king_early {
+        king_steps::<LIMIT>(position, list, &safety);
     }
 }
 
@@ -737,6 +836,25 @@ mod tests {
             "ordered inventory: {context}"
         );
         assert_eq!(capped.len, old.len.min(2), "bounded count: {context}");
+        let mut known = MoveList::new();
+        generate_known(position, &mut known, in_check(position, position.side));
+        assert_eq!(known.as_slice(), old.as_slice(), "known order: {context}");
+        let king = position.piece_squares(position.side, PieceKind::King)[0];
+        let checkers = find_attackers::<2>(&position.board, king, position.side.opponent());
+        if checkers.len != 0 && position.ep >= 64 {
+            let mut projected = MoveList::new();
+            let only = (checkers.len == 1).then_some(checkers.squares[0]);
+            let count = projected_replies::generate(&position.attack_view(), king, position.side,
+                only, &mut projected);
+            assert_eq!(count, old.len.min(2), "projected count: {context}");
+            assert_eq!(projected.len, count);
+            assert!(projected.as_slice().iter().all(|m| old.as_slice().contains(m)));
+            if count == 2 {
+                assert_ne!(projected.moves[0], projected.moves[1]);
+            } else {
+                assert_eq!(projected.as_slice(), old.as_slice());
+            }
+        }
         if old.len < 2 {
             assert_eq!(
                 capped.as_slice(),
@@ -841,6 +959,130 @@ mod tests {
             for &mv in moves.as_slice() {
                 compare_projection(&position.played_unchecked(mv), &format!("{fen} / {mv}"));
             }
+        }
+    }
+
+    #[test]
+    fn known_pawn_masks_keep_capture_order_pushes_and_fallback() {
+        for (fen, admitted) in [
+            // Two edge pawns and a central pawn with all four choices.
+            ("7k/8/8/8/8/1n1n1n1n/P3P2P/1K6 w - - 0 1", true),
+            ("1k6/p3p2p/1N1N1N1N/8/8/8/8/7K b - - 0 1", true),
+            // Both EP prefix moves precede ordinary captures and pushes.
+            ("4k3/8/8/2PpP3/8/8/PP1P1PPP/R3K2R w KQ d6 0 1", true),
+            ("7k/8/1n3n2/2PpP3/8/8/8/K7 w - d6 0 1", true),
+            ("k7/8/8/8/2pPp3/1N3N2/8/7K b - d3 0 1", true),
+            // A pinned pawn or possible promotion keeps the general path.
+            ("k3r3/8/8/8/8/3p4/4P3/4K3 w - - 0 1", false),
+            ("7k/P7/8/8/8/8/8/K7 w - - 0 1", false),
+        ] {
+            let mut p = Position::from_fen(fen).unwrap();
+            assert!(!in_check(&p, p.side), "{fen}");
+            let side = p.side.index();
+            p.squares[side][..p.counts[side][0] as usize].reverse();
+            p.validate().unwrap();
+            let king = p.piece_squares(p.side, PieceKind::King)[0];
+            let safety = GenerationSafety::new(&p, king, Checkers {
+                squares: [Square(0); 2],
+                len: 0,
+            });
+            let mut list = MoveList::new();
+            assert_eq!(pawn_moves::try_generate(&p, &mut list, &safety), admitted);
+            compare_projection(&p, fen);
+        }
+    }
+
+    #[test]
+    fn known_evasions_keep_source_direction_and_pawn_priority_order() {
+        for fen in [
+            // Each of c4 and a3 can interpose on multiple squares.
+            "4r2k/8/8/8/2N5/Q6R/2N5/4K3 w - - 0 1",
+            // Two capture promotions, with opposite file priorities.
+            "4r2k/3P1P2/8/8/8/8/8/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/3p1p2/4R2K b - - 0 1",
+            // Single and double pushes, with one obstructed double push.
+            "7k/8/8/8/K6r/3P1P2/1PP2P2/8 w - - 0 1",
+            "8/1pp2p2/3p1p2/k6R/8/8/8/7K b - - 0 1",
+            // Never emit a capture of an adjacent king.
+            "8/8/8/8/8/8/3k4/3RK3 w - - 0 1",
+        ] {
+            let mut p = Position::from_fen(fen).unwrap();
+            assert!(in_check(&p, p.side));
+            compare_projection(&p, fen);
+            let mut start = 0;
+            let side = p.side.index();
+            for count in p.counts[side] {
+                let end = start + count as usize;
+                p.squares[side][start..end].reverse();
+                start = end;
+            }
+            p.validate().unwrap();
+            compare_projection(&p, fen);
+        }
+    }
+
+    #[test]
+    fn projected_pins_when_the_king_cannot_step() {
+        // In each case the cap of two cannot be reached by king steps.
+        // The projected path must consider the pinned pawn itself.
+        for (fen, replies, prefix) in [
+            ("k3r3/8/8/8/8/3n4/3PPP2/3BKB2 w - - 0 1", 0, &[][..]),
+            ("k3r3/8/8/8/8/2Rn4/3PPP2/3BKB2 w - - 0 1", 1, &["c3d3"][..]),
+            ("r1b4k/1P6/KP6/PP6/8/8/8/8 w - - 0 1", 0, &[][..]),
+            ("r6k/1P6/KP6/PP6/8/8/8/8 w - - 0 1", 4, &["b7a8q", "b7a8r"][..]),
+        ] {
+            let p = Position::from_fen(fen).unwrap();
+            compare_projection(&p, fen);
+            assert_eq!(inventory(fen).len(), replies, "{fen}");
+            let king = p.king_known(p.side);
+            let checkers = find_attackers::<2>(&p.board, king, p.side.opponent());
+            assert_eq!(checkers.len, 1, "{fen}");
+            let mut projected = MoveList::new();
+            let count = projected_replies::generate(
+                &p.attack_view(), king, p.side, Some(checkers.squares[0]), &mut projected,
+            );
+            assert_eq!(count, prefix.len(), "{fen}");
+            let moves: Vec<_> = projected.as_slice().iter().map(ToString::to_string).collect();
+            assert_eq!(moves, prefix, "{fen}");
+        }
+    }
+
+    #[test]
+    fn sole_blockers_cannot_evade_an_independent_check() {
+        for (fen, excluded) in [
+            ("k3r3/8/8/8/8/8/4B3/r3K3 w - - 0 1", "e2d1"),
+            ("k3r3/8/8/8/8/3n4/4P3/4K3 w - - 0 1", "e2d3"),
+            ("k3r3/8/8/8/8/8/4N3/r3K3 w - - 0 1", "e2c1"),
+            ("4r2k/8/8/8/8/2b5/3B4/4K3 w - - 0 1", "d2e3"),
+        ] {
+            let p = Position::from_fen(fen).unwrap();
+            assert!(in_check(&p, p.side), "{fen}");
+            compare_projection(&p, fen);
+            assert!(!inventory(fen).iter().any(|mv| mv == excluded));
+        }
+    }
+
+    #[test]
+    fn projected_evasions_match_for_special_pawn_and_king_replies() {
+        for (fen, reply) in [
+            ("7k/8/8/PP6/K6r/PP6/2P5/8 w - - 0 1", "c2c4"),
+            ("8/2p5/pp6/k6R/pp6/8/8/7K b - - 0 1", "c7c5"),
+            ("1r5K/P5PP/8/8/8/8/8/k7 w - - 0 1", "a7b8q"),
+            ("r6K/2P3PP/8/8/8/8/8/k7 w - - 0 1", "c7c8q"),
+            ("7k/8/8/8/2b5/2p5/2R4r/K6r w - - 0 1", "c2c1"),
+            ("7k/7R/6K1/8/8/8/8/8 b - - 0 1", "h8g8"),
+        ] {
+            let position = Position::from_fen(fen).unwrap();
+            assert!(in_check(&position, position.side));
+            assert!(inventory(fen).iter().any(|movement| movement == reply));
+            let mut replies = MoveList::new();
+            let king = position.piece_squares(position.side, PieceKind::King)[0];
+            let only = find_attackers::<2>(&position.board, king, position.side.opponent());
+            assert_eq!(only.len, 1);
+            projected_replies::generate(&position.attack_view(), king, position.side,
+                Some(only.squares[0]), &mut replies);
+            assert!(replies.as_slice().iter().any(|movement| movement.to_string() == reply), "{fen}");
+            compare_projection(&position, fen);
         }
     }
 

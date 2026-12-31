@@ -9,6 +9,13 @@ The distribution contains the two WASM modules, `rook-worker.js`, and a build re
 
 ## Build
 
+The [release builder](../release/README.md#optimized-campaign-build) builds
+and checks the profiled SIMD engine and its browser worker alongside the
+optimized native engine.
+
+To build the ordinary and diagnostic modules without PGO, use the
+following procedure.
+
 Use Rust 1.85 or later, with the matching `wasm32-unknown-unknown` standard library
 and a WASM linker. With rustup:
 

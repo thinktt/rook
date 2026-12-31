@@ -12,6 +12,15 @@ For engine history, start with the [local adoption/handoff](experiments/first-ma
 
 The ordinary `rook2` executable serves the live King XBoard byte stream. Optional `--diagnostic-seed-command` enables persistent `king_seed` overrides; `--work-clock=kingwcr` explicitly selects the default work clock, and `--work-clock-post=work` enables fine-work posts. The separate [diagnostic adapter](diagnostic/README.md) serves mandatory JSON operations; `rook2-dev` provides the [development interfaces](tools/README.md).
 
+Build and verify the optimized native and browser release candidates:
+
+```sh
+python3 release/build.py --campaign --output /absolute/fresh/campaign-output
+```
+
+The [release guide](release/README.md#optimized-campaign-build) describes
+the container, the outputs and the qualification boundary.
+
 A fresh generic development build, with a new output directory:
 
 ```sh

@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+test ! -e STOP
+name=$1;shift
+args=()
+for i;do path=$i/bin; if [ "$i" = base ]; then path=base;fi; args+=(--engine "$i=$PWD/$path");done
+replay/run --output "$name" --cases "${CASES:-1,5,9,14,21,24,31,40,49,53}" --rounds "${ROUNDS:-2}" --warmups "${WARM:-0}" "${args[@]}" > "$name.log" 2>&1 || { tail "$name.log";exit 1; }
+taskset -c 0-5,8-13 node replay/verify.mjs "$name"
+tail -1 "$name.log"

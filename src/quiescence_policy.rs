@@ -92,33 +92,51 @@ pub fn allowance(
     retained_positional: i32,
     pawn_progress: i32,
 ) -> i32 {
+    allowance_using(root, parent, movement, retained_positional, pawn_progress, None)
+}
+
+#[inline]
+pub(crate) fn allowance_using(
+    root: &RootContext,
+    parent: &Position,
+    movement: &Move,
+    retained_positional: i32,
+    pawn_progress: i32,
+    table: Option<&mut crate::evaluation::MaterialTable>,
+) -> i32 {
+    capture_allowance(root, parent, movement, retained_positional, pawn_progress, table).0
+}
+
+/// Q needs the same parent-side exception again at child admission.
+#[inline]
+pub(crate) fn capture_allowance(
+    root: &RootContext,
+    parent: &Position,
+    movement: &Move,
+    retained_positional: i32,
+    pawn_progress: i32,
+    table: Option<&mut crate::evaluation::MaterialTable>,
+) -> (i32, bool) {
     debug_assert_eq!(movement.kind(), MoveKind::Ordinary);
     let victim = parent.board[movement.to().0 as usize];
     debug_assert!(!victim.is_empty() && victim.kind() != PieceKind::King);
-    let before = root.material(parent);
-    // Material reads counts only. This is a hypothetical count state, not a child
-    // transition: chronology, mailbox and fingerprints must not be rewritten.
-    let mut after = *parent;
-    after.counts[victim.color().index()][victim.kind().index()] -= 1;
-    let after = root.material(&after);
     let sign = if victim.color() == Color::White {
         1
     } else {
         -1
     };
-    let gain = -sign * (after - before);
+    let gain = -sign * match table {
+        Some(table) => table.capture_delta(root, parent, victim.color(), victim.kind()),
+        None => root.capture_delta(parent, victim.color(), victim.kind()),
+    };
     let retained = if victim.kind() == PieceKind::Pawn && sign * pawn_progress > 0 {
         pawn_progress
     } else {
         retained_positional
     };
-    gain + 50
-        + (sign * retained).max(0)
-        + if capture_exception(parent, movement) {
-            800
-        } else {
-            0
-        }
+    let exception = capture_exception(parent, movement);
+    let amount = gain + 50 + (sign * retained).max(0) + if exception { 800 } else { 0 };
+    (amount, exception)
 }
 
 /// Policy value, distinct from the ordering-only king1500/low-attacker bonus.
@@ -152,16 +170,33 @@ pub fn capture_policy<F: FnOnce() -> bool>(
     defended: F,
 ) -> CaptureDecision {
     debug_assert!(context.iteration_depth >= 1 && moving_piece_value >= 0);
+    capture_with_price(initial_estimate, || moving_piece_value, context, defended)
+}
+
+/// The attacker's value matters only once a support query is possible.
+#[inline]
+pub(crate) fn capture_with_price(
+    initial_estimate: i32,
+    price: impl FnOnce() -> i32,
+    context: CaptureContext,
+    defended: impl FnOnce() -> bool,
+) -> CaptureDecision {
+    debug_assert!(context.iteration_depth >= 1);
     let threshold = context.best.max(context.alpha);
     let boundary = context.target + (context.iteration_depth - 1) / 2;
-    let defense_queried = context.ply >= boundary
-        && initial_estimate > threshold
-        && initial_estimate - moving_piece_value <= threshold;
-    let estimate = if defense_queried && defended() {
-        initial_estimate - moving_piece_value
-    } else {
-        initial_estimate
-    };
+    let mut estimate = initial_estimate;
+    let mut defense_queried = false;
+    if context.ply >= boundary && initial_estimate > threshold {
+        let moving_piece_value = price();
+        debug_assert!(moving_piece_value >= 0);
+        let discounted = initial_estimate - moving_piece_value;
+        if discounted <= threshold {
+            defense_queried = true;
+            if defended() {
+                estimate = discounted;
+            }
+        }
+    }
     let force_search = estimate > threshold;
     CaptureDecision {
         estimate,
@@ -301,6 +336,39 @@ mod tests {
             allowance(&root, &parent, &capture, -17, -500),
             baseline + 17
         );
+    }
+
+    #[test]
+    fn lazy_price_matches_eager_capture_arithmetic_at_each_gate() {
+        for ply in [2, 3, 4] {
+            for (best, alpha) in [(90, 100), (100, 90), (100, 100)] {
+                let context = CaptureContext { ply, target: 1, iteration_depth: 5, best, alpha };
+                for initial in [80, 99, 100, 101, 120, 121] {
+                    for value in [0, 1, 20, 1500] {
+                        for defended in [false, true] {
+                            let mut priced = false;
+                            let mut queried = false;
+                            let decision = capture_with_price(
+                                initial,
+                                || { priced = true; value },
+                                context,
+                                || { queried = true; defended },
+                            );
+                            let probe = ply >= 3 && initial > 100 && initial - value <= 100;
+                            let estimate = if probe && defended { initial - value } else { initial };
+                            assert_eq!(priced, ply >= 3 && initial > 100);
+                            assert_eq!(queried, probe);
+                            assert_eq!(decision, CaptureDecision {
+                                estimate,
+                                best: if estimate > 100 { best } else { best.max(estimate) },
+                                force_search: estimate > 100,
+                                defense_queried: probe,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

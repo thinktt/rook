@@ -5,6 +5,10 @@ use crate::position::Position;
 use crate::types::{Color, Move, MoveKind, PieceKind, Square};
 
 mod check_masks;
+mod prices;
+pub(crate) use prices::QPrices;
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+mod network;
 #[cfg(test)]
 #[path = "tactical/check_mask_tests.rs"]
 mod check_mask_tests;
@@ -78,21 +82,64 @@ pub fn generate(position: &Position, out: &mut MoveList) {
 
 /// Private native route: placement planes must describe this exact Position.
 /// Public/custom callers retain the legacy scalar generation above.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn generate_for_search(position: &Position, out: &mut MoveList,
-    coherent_geometry: bool) {
+    coherent_geometry: bool) -> crate::attacks::QChecks {
     if !coherent_geometry {
         generate(position, out);
-        return;
+        return crate::attacks::QChecks::PROJECT;
     }
     out.clear();
     let side = position.side;
-    let enemy_king = position.piece_squares(side.opponent(), PieceKind::King)[0];
-    pawn_candidates(position, out, side, enemy_king);
-    check_masks::generate_nonpawns(position, out, side, enemy_king);
+    let enemy_king = position.plane_king(side.opponent());
+    pawn_prefix(position, out, side, enemy_king);
+    check_masks::generate_suffix(position, out, side, enemy_king)
 }
 
-// One numerical/order owner for EP, pawn prefixes, captures and queen promotions.
-fn pawn_candidates(position: &Position, out: &mut MoveList, side: Color, enemy_king: Square) {
+/// Beyond the Q horizon only moves to the previous destination survive.
+/// On an occupied enemy square those moves are precisely the pseudo-attacks,
+/// including pinned pieces. With several attackers, unrelated moves can affect
+/// the gap-six sort's tie order. Return false to keep the full list then.
+pub(crate) fn single_recapture(
+    position: &Position,
+    previous: Option<Move>,
+    out: &mut MoveList,
+) -> bool {
+    out.clear();
+    let Some(previous) = previous.filter(|&m| m != Move::NONE) else {
+        return true;
+    };
+    let to = previous.to();
+    let victim = position.board[to.0 as usize];
+    if victim.is_empty() || victim.color() == position.side {
+        // Don't infer an occupied destination from supplied history. Empty
+        // destinations might even have quiet checks or an en-passant move.
+        return false;
+    }
+    if victim.kind() == PieceKind::King {
+        return true;
+    }
+    let sources = position.attack_view().attackers(to, position.side);
+    if sources == 0 {
+        return true;
+    }
+    if sources & (sources - 1) != 0 {
+        return false;
+    }
+    let from = Square(sources.trailing_zeros() as u8);
+    let kind = if matches!(to.rank(), 0 | 7)
+        && position.board[from.0 as usize].kind() == PieceKind::Pawn
+    {
+        MoveKind::Promotion(PieceKind::Queen)
+    } else {
+        MoveKind::Ordinary
+    };
+    out.push(Move::new(from, to, kind));
+    true
+}
+
+// Both routes share the exact EP and quiet pawn check prefix.
+fn pawn_prefix(position: &Position, out: &mut MoveList, side: Color, enemy_king: Square) {
     let forward = if side == Color::White { 1 } else { -1 };
     let source_rank = -forward;
     let prefix_files = if side == Color::White {
@@ -137,6 +184,11 @@ fn pawn_candidates(position: &Position, out: &mut MoveList, side: Color, enemy_k
             }
         }
     }
+}
+
+fn pawn_candidates(position: &Position, out: &mut MoveList, side: Color, enemy_king: Square) {
+    pawn_prefix(position, out, side, enemy_king);
+    let forward = if side == Color::White { 1 } else { -1 };
     let prefix_len = out.len;
     let capture_files = if side == Color::White {
         [1, -1]
@@ -346,17 +398,23 @@ pub fn order_by(
     let mut first = MOVE_CAPACITY;
     for &movement in list.as_slice() {
         let priority = priority_for(movement);
-        if priority > 1 {
-            first -= 1;
-            scratch[first] = movement;
-            priorities[first] = priority;
-        } else {
-            scratch[low] = movement;
-            low += 1;
-        }
+        // Both open slots are safe. Before the last move they are
+        // distinct. At capacity the last writes can alias, writing the
+        // same move. Advance only the end chosen by the key.
+        scratch[first - 1] = movement;
+        priorities[first - 1] = priority;
+        scratch[low] = movement;
+        first -= usize::from(priority > 1);
+        low += usize::from(priority <= 1);
+    }
+    let preferred = MOVE_CAPACITY - first;
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    if (16..=32).contains(&preferred) {
+        network::order(scratch, priorities, &mut list.moves[..preferred]);
+        list.moves[preferred..preferred + low].copy_from_slice(&scratch[..low]);
+        return;
     }
     priority_sequence(&mut scratch[first..], &mut priorities[first..]);
-    let preferred = MOVE_CAPACITY - first;
     list.moves[..preferred].copy_from_slice(&scratch[first..]);
     list.moves[preferred..preferred + low].copy_from_slice(&scratch[..low]);
 }
@@ -614,5 +672,54 @@ mod tests {
         let mut legal = MoveList::new();
         generate_legal(&starting, &mut legal);
         assert_eq!(legal.len, 20);
+    }
+}
+
+#[cfg(test)]
+mod joined_partition_tests {
+    use super::*;
+
+    #[test]
+    fn every_length_and_last_slot_preserve_order_and_single_visits() {
+        let mut work = OrderingScratch::new();
+        let mut list = MoveList::new();
+        let mut seed = 0x11cf_aa09u32;
+        for len in (0..=48).chain([75, 128, MOVE_CAPACITY - 1, MOVE_CAPACITY]) {
+            for mode in 0..20 {
+                let mut high = Vec::new();
+                let mut low = Vec::new();
+                let mut priorities = Vec::new();
+                list.clear();
+                for i in 0..len {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let v = match mode {
+                        0 => 0,
+                        1 => u32::MAX,
+                        2 => (i % 2) as u32,
+                        3 => (i % 3) as u32,
+                        4 => if i + 1 == len { 2 } else { 1 },
+                        5 => if i + 1 == len { 1 } else { 2 },
+                        6..=10 => if i + (mode + 9) * 2 >= len { seed.max(2) } else { seed & 1 },
+                        _ => [0, 1, 2, 65536, 4, 1023, 0xffff_0000, seed][(seed >> 29) as usize],
+                    };
+                    let m = Move((i + 1) as u16);
+                    list.push(m);
+                    priorities.push(v);
+                    if v > 1 { high.push(m); } else { low.push(m); }
+                }
+                high.reverse();
+                let mut keys: Vec<_> = high.iter().map(|m| priorities[m.0 as usize - 1]).collect();
+                priority_sequence(&mut high, &mut keys);
+                high.extend(low);
+                let mut visits = 0;
+                order_by(&mut list, &mut work, |m| {
+                    visits += 1;
+                    assert_eq!(usize::from(m.0), visits);
+                    priorities[visits-1]
+                });
+                assert_eq!(visits, len);
+                assert_eq!(list.as_slice(), high.as_slice());
+            }
+        }
     }
 }
