@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+test ! -e STOP
+export PATH=/usr/bin:/bin
+tc=/usr
+libs=()
+if [[ -n ${ROOK_RUST99_ROOT:-} ]]; then
+    tc=$(realpath -e "$ROOK_RUST99_ROOT")
+    export PATH="$tc/bin:$PATH"
+    export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu:$tc/lib/llvm-22/lib"
+    libs=("LD_LIBRARY_PATH=$LD_LIBRARY_PATH")
+    test "$(rustc --print sysroot)" = "$tc"
+    [[ "$(rustc -V)" == "rustc 1.99.1 "* ]]
+fi
+id=$1 src=$2 mode=${3:-generic}
+cpu=${ROOK_EXPERIMENT_CPU-x86-64}
+case $cpu in
+  x86-64|x86-64-v3) ;;
+  *) echo "Unsupported target CPU: $cpu" >&2; exit 2 ;;
+esac
+out=$PWD/$id
+mkdir "$out"
+cp -a "$src"/{Cargo.lock,Cargo.toml,src} "$out"/
+cd "$out"
+find src -type f -print0 | sort -z | xargs -0 sha256sum > sources
+sha256sum Cargo.* >>sources
+rustc -Vv > compiler
+flags=(-C "target-cpu=$cpu")
+case "$mode" in
+ gen) mkdir raw; flags+=(-C profile-generate="$out/raw");;
+ pgo) p=$(realpath "$4");sha256sum "$p" >profile.sha; flags+=(-C profile-use="$p" -C 'llvm-args=-pgo-warn-missing-function -enable-ext-tsp-block-placement=true -ext-tsp-apply-without-profile=false');;
+ generic);;
+ *) exit 1;;
+esac
+export CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\037'; echo "${flags[*]}")
+taskset -c 0-5,8-13 env -i PATH="$PATH" "${libs[@]}" HOME="$HOME" LC_ALL=C.UTF-8 \
+    CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS" "$tc/bin/cargo" build --offline --locked --release --verbose --target x86_64-unknown-linux-gnu --jobs 4 --bin rook2 >log 2>&1 || { tail -12 log; exit 1; }
+cp target/x86_64-unknown-linux-gnu/release/rook2 bin
+sha256sum -c --quiet sources
+sha256sum bin
+grep -iE 'warn|mismatch' log | grep -v 'Running ' | head -5 || true

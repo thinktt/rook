@@ -64,18 +64,104 @@ pub struct Selection {
     pub reused: bool,
 }
 
+// Cache an exact transposition of the active fields. Bit indices refer to
+// retained descriptor slots, not board squares. Walking from the low bit
+// keeps the earlier path on a tie. Each group is still 64 bytes.
 #[derive(Clone, Copy)]
-struct Retained {
+pub(crate) struct Retained {
     identity: u32,
-    structure: PawnStructure,
+    pub(crate) base_score: [i32; 2],
+    pub(crate) pawns: [u64; 2],
+    squares: [[Square; 8]; 2],
+    weakness: [[Weakness; 8]; 2],
+    candidates: [u8; 2],
+    weak: [u8; 2],
 }
 
 impl Retained {
+    // Every successfully classified descriptor can advance one rank
+    // onto the board. Even malformed supplied orders in release builds
+    // may contain Square(64) for Black, but cannot contain this value.
+    const END: Square = Square(u8::MAX);
+
     const EMPTY: Self = Self {
         identity: 0,
-        structure: PawnStructure::EMPTY,
+        base_score: [0; 2],
+        pawns: [0; 2],
+        squares: [[Self::END; 8]; 2],
+        weakness: [[Weakness::None; 8]; 2],
+        candidates: [0; 2],
+        weak: [0; 2],
     };
+
+    pub(crate) fn pack(identity: u32, source: &PawnStructure) -> Self {
+        let mut result = Self { identity, base_score: source.base_score, ..Self::EMPTY };
+        for side in [Color::White, Color::Black] {
+            let i = side.index();
+            for (j, d) in source.pawn_slice(side).iter().enumerate() {
+                result.pawns[i] |= 1u64.wrapping_shl(d.square.0 as u32);
+                result.squares[i][j] = d.square;
+                result.weakness[i][j] = d.weakness;
+                result.candidates[i] |= u8::from(d.candidate) << j;
+                result.weak[i] |= u8::from(d.weakness != Weakness::None) << j;
+            }
+        }
+        result
+    }
+
+    fn unpack(&self) -> PawnStructure {
+        let mut result = PawnStructure { base_score: self.base_score, ..PawnStructure::EMPTY };
+        for i in 0..2 {
+            for j in 0..8 {
+                let square = self.squares[i][j];
+                if square == Self::END {
+                    break;
+                }
+                result.pawns[i][j] = PawnDescriptor {
+                    square,
+                    candidate: self.candidates[i] & (1 << j) != 0,
+                    weakness: self.weakness[i][j],
+                };
+                result.lengths[i] += 1;
+            }
+        }
+        result
+    }
+
+    #[inline]
+    fn slots(mut mask: u8) -> impl Iterator<Item = usize> {
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(j)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn weak(&self, side: Color) -> impl Iterator<Item = (Square, Weakness)> + '_ {
+        let i = side.index();
+        Self::slots(self.weak[i]).map(move |j| (self.squares[i][j], self.weakness[i][j]))
+    }
+
+    #[inline]
+    pub(crate) fn has_candidates(&self, side: Color) -> bool {
+        self.candidates[side.index()] != 0
+    }
+
+    #[inline]
+    pub(crate) fn candidates(&self, side: Color) -> impl Iterator<Item = Square> + '_ {
+        let i = side.index();
+        Self::slots(self.candidates[i]).map(move |j| self.squares[i][j])
+    }
 }
+
+// During a search-only miss, classify all files with rank shifts.
+// For White a square has a pawn ahead when it is strictly south of it.
+// In particular, stacked pawns still contribute one bit per square.
+mod coherent;
 
 pub struct PawnCache {
     groups: [Retained; 128],
@@ -117,22 +203,24 @@ impl PawnCache {
     where
         F: FnOnce() -> PawnStructure,
     {
+        let (retained, reused) = self.lookup(identity, || Retained::pack(identity, &build()));
+        Selection { structure: retained.unpack(), reused }
+    }
+
+    pub(crate) fn for_search(
+        &mut self, position: &Position, influence: &Influence,
+        profiles: Option<&[[u64; 8]; 2]>,
+    ) -> (&Retained, bool) {
+        self.lookup(position.pawn, || coherent::fresh(position, influence, profiles))
+    }
+
+    fn lookup(&mut self, identity: u32, build: impl FnOnce() -> Retained) -> (&Retained, bool) {
         let retained = &mut self.groups[(identity % 128) as usize];
-        if retained.identity == identity {
-            return Selection {
-                structure: retained.structure,
-                reused: true,
-            };
+        let reused = retained.identity == identity;
+        if !reused {
+            *retained = build();
         }
-        let structure = build();
-        *retained = Retained {
-            identity,
-            structure,
-        };
-        Selection {
-            structure,
-            reused: false,
-        }
+        (retained, reused)
     }
 }
 
@@ -284,6 +372,87 @@ mod tests {
     fn evaluated(placement: &str, weights: [i32; 2]) -> PawnStructure {
         let position = position(placement);
         fresh(&position, &Influence::build(&position), weights)
+    }
+
+    #[test]
+    fn active_slot_is_distinct_from_public_empty_value() {
+        let mut source = PawnStructure::EMPTY;
+        source.lengths[1] = 2;
+        source.pawns[1][0].square = Square(64);
+        source.pawns[1][1].square = Square(44);
+        source.pawns[1][1].candidate = true;
+        assert_eq!(Retained::pack(3, &source).unpack(), source);
+        assert_eq!(Retained::END.offset(0, -1), None);
+        assert_eq!(Retained::END.offset(0, 1), None);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn malformed_supplied_black_order_keeps_earlier_public_release_behavior() {
+        let p = position("7k/2p5/4p3/8/8/8/8/K7");
+        let map = Influence::build(&p);
+        let black = [Square(64), Square(44)];
+        let expected = fresh_with_order(&p, &map, [&[], &black], [1024; 2]);
+        assert_eq!(expected.pawn_slice(Color::Black).len(), 2);
+        assert_eq!(expected.pawns[1][0].square, Square(64));
+        let mut cache = PawnCache::new();
+        assert_eq!(cache.select_with_order(&p, &map, [&[], &black]).structure, expected);
+        assert_eq!(cache.select(&p, &map).structure, expected);
+    }
+
+    #[test]
+    fn cached_sets_preserve_supplied_order_penalties_and_collisions() {
+        use crate::pawn_terms;
+        let mut seed = 0x2197_7dc9_d935_930au64;
+        let mut next = || {
+            seed ^= seed << 9;
+            seed ^= seed >> 17;
+            seed ^= seed << 18;
+            seed as usize
+        };
+        for placement in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
+            "7k/6P1/1p1pP3/4pP2/8/2p5/4P3/K7",
+            "7k/8/2p4P/2p5/7P/1p6/p5PP/K7",
+            "7k/8/8/8/8/8/8/K7",
+        ] {
+            let p = position(placement);
+            let mut map = Influence::build(&p);
+            let mut retained = fresh(&p, &map, [1024; 2]);
+            for _ in 0..1024 {
+                for byte in map.profiles.iter_mut().flatten() {
+                    *byte = next() as u8;
+                }
+                for side in [Color::White, Color::Black] {
+                    let i = side.index();
+                    let group = p.piece_squares(side, PieceKind::Pawn);
+                    let count = next() % 9;
+                    retained.lengths[i] = count as u8;
+                    retained.pawns[i].fill(PawnDescriptor::EMPTY);
+                    for d in &mut retained.pawns[i][..count] {
+                        d.square = if group.is_empty() || next() % 4 == 0 {
+                            Square((next() % 48 + 8) as u8)
+                        } else {
+                            group[next() % group.len()]
+                        };
+                        d.candidate = next() & 1 != 0;
+                        d.weakness = [
+                            Weakness::None,
+                            Weakness::Isolated,
+                            Weakness::BlockedBackward,
+                            Weakness::ExposedBackward,
+                            Weakness::ExposedLevel,
+                        ][next() % 5];
+                    }
+                }
+                let cached = Retained::pack(p.pawn, &retained);
+                assert_eq!(cached.unpack(), retained);
+                assert_eq!(
+                    pawn_terms::from_retained(&p, &map, &cached, p.phase()),
+                    pawn_terms::compute(&p, &map, &retained)
+                );
+            }
+        }
     }
 
     #[test]

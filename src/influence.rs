@@ -9,6 +9,7 @@ use crate::position::Position;
 use crate::types::{Color, Piece, PieceKind, Square};
 
 mod coherent;
+pub(crate) use coherent::{build_with_planes, paired_attacks};
 #[cfg(test)]
 mod coherent_tests;
 

@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+dir=$(dirname "$(realpath "$0")")
+exec flock -n "$dir/measure.lock" taskset -c 0-5,8-13 /usr/bin/node "$dir/replay.mjs" "$@"

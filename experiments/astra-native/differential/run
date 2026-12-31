@@ -1,0 +1,50 @@
+#!/bin/bash
+# Generate reproducible non-timing search transcripts for two or more source snapshots.
+set -euo pipefail
+if [ "$#" -lt 5 ]; then
+  echo "Usage: $0 NEW_OUTPUT COUNT NONZERO_SEED CONTROL_SOURCE CANDIDATE_SOURCE [...]" >&2
+  exit 2
+fi
+out=$(realpath -m "$1")
+count=$2 seed=$3
+shift 3
+here=$(dirname "$(realpath "$0")")
+mkdir "$out"
+cp "$here"/{run,probe.rs} "$out/"
+cd_at_start=$PWD
+printf 'count=%s\nseed=%s\n' "$count" "$seed" >"$out/parameters"
+export PATH=/usr/bin:/bin
+rustc -Vv >"$out/compiler"
+export CARGO_ENCODED_RUSTFLAGS=$'-C\037target-cpu=x86-64'
+n=0
+for root in "$@"; do
+    cd "$cd_at_start"
+    d="$out/image-$n"
+    mkdir "$d"
+    realpath "$root" >"$d/origin"
+    cp -a "$root"/{src,Cargo.toml,Cargo.lock} "$d/"
+    cd "$d"
+    find src -type f -print0 | sort -z | xargs -0 sha256sum >sources
+    sha256sum Cargo.* >>sources
+    test ! -e src/bin/campaign_probe.rs
+    cp ../probe.rs src/bin/campaign_probe.rs
+    cargo build --release --offline --locked --target x86_64-unknown-linux-gnu --jobs 3 \
+        --bin campaign_probe --verbose >build.log 2>&1 || { tail -25 build.log; exit 1; }
+    sha256sum --check --quiet sources
+    cp target/x86_64-unknown-linux-gnu/release/campaign_probe probe
+    sha256sum probe src/bin/campaign_probe.rs >artifacts
+    echo "image=$n $(cat origin)"
+    ./probe "$count" "$seed" >transcript 2>stderr || { tail -12 stderr; exit 1; }
+    test ! -s stderr
+    sha256sum transcript | tee transcript.sha256
+    for word in case call ok limit terminal; do
+        printf '%s %s\n' "$word" "$(grep -c "^$word\b" transcript || true)"
+    done | tee counts
+    test "$(grep -c '^case ' transcript)" = "$count"
+    if (( n > 0 )); then cmp ../image-0/transcript transcript; fi
+    (( n += 1 ))
+done
+cd "$out"
+sha256sum probe.rs run parameters compiler image-*/{artifacts,counts,origin,sources,transcript.sha256} >receipt.sha256
+echo "identical $n transcripts" >verified
+cat verified

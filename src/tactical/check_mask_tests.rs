@@ -247,7 +247,27 @@ fn compare_coherent(position: &Position) -> Vec<Move> {
     assert_eq!(public.as_slice(), expected.as_slice(), "public scalar versus frozen43");
     for geometry in [false, true] {
         let mut actual = seeded_list();
-        super::generate_for_search(position, &mut actual, geometry);
+        let checks = super::generate_for_search(position, &mut actual, geometry);
+        for &mv in actual.as_slice() {
+            if mv.kind() != MoveKind::Ordinary {
+                continue;
+            }
+            if geometry && !crate::movegen::in_check(position, position.side) {
+                let king = position.king_known(position.side);
+                let after = if mv.from() == king { mv.to() } else { king };
+                let board = crate::movegen::projected_board(position, mv);
+                assert_eq!(crate::attacks::QChecks::unsafe_ordinary(position, king, mv),
+                    crate::movegen::attacked(&board, after, position.side.opponent()),
+                    "safety {mv} in {}", position.placement());
+            }
+            let king = position.king_known(position.side.opponent());
+            if let Some(check) = checks.tactical(position, mv, king) {
+                assert!(geometry);
+                let bits = position.attack_view().projected(position, mv);
+                assert_eq!(crate::movegen::projected_checks(&bits, king, position.side, mv.to()),
+                    (check, false, check.then_some(mv.to())), "{mv} in {}", position.placement());
+            }
+        }
         assert_eq!(actual.as_slice(), expected.as_slice(), "complete ordered vector; geometry={geometry}");
     }
     assert_eq!(*position, saved, "generation cannot mutate chronology/placement");
@@ -402,7 +422,7 @@ fn scalar_outcome(position: &Position, route: u8) -> (bool, Vec<Move>) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match route {
         0 => legacy_generate(position, &mut output),
         1 => super::generate(position, &mut output),
-        2 => super::generate_for_search(position, &mut output, false),
+        2 => { super::generate_for_search(position, &mut output, false); }
         _ => unreachable!(),
     }));
     (result.is_err(), output.as_slice().to_vec())
@@ -438,4 +458,108 @@ fn experiment51_public_and_false_stale_lazy_domains_remain_scalar() {
     assert!(!expected.1.iter().any(|mv| mv.kind() == MoveKind::EnPassant));
     assert_eq!(scalar_outcome(&occupied_ep, 1), expected);
     assert_eq!(scalar_outcome(&occupied_ep, 2), expected);
+}
+
+#[test]
+fn sparse_suffix_multiple_pawns_leapers_and_promotion_captures() {
+    for fen in [
+        "rrr2rrr/1P4P1/8/3k4/8/8/8/K7 w - - 0 1",
+        "k7/8/1r4r1/P1P2P1P/8/8/8/7K w - - 0 1",
+        "k7/8/2r1r3/1r3r2/3N4/1r3r2/2r1r3/7K w - - 0 1",
+        "k7/8/8/2rrr3/2rKr3/2rrr3/8/8 w - - 0 1",
+        "k7/8/8/8/3Q4/8/8/7K w - - 0 1",
+    ] {
+        let setup = Position::from_fen(fen).unwrap();
+        for position in [setup, mirror(&setup)] {
+            compare_coherent(&position);
+            compare_coherent(&reversed_chronology(position));
+        }
+    }
+}
+
+#[test]
+fn ordinary_noncheck_safety_covers_king_captures_pins_and_reblocking() {
+    for (fen, from, to, unsafe_move) in [
+        ("4k3/8/8/8/8/8/3r4/4K3 w - - 0 1", "e1", "d2", false),
+        ("3rk3/8/8/8/8/8/3r4/4K3 w - - 0 1", "e1", "d2", true),
+        ("k3r3/8/8/8/8/8/4R2p/4K3 w - - 0 1", "e2", "h2", true),
+        ("k3r3/8/8/8/8/8/4R2p/4K3 w - - 0 1", "e2", "e8", false),
+        ("k3r3/8/8/8/8/8/4R2p/4K3 w - - 0 1", "e2", "e4", false),
+        ("4k3/8/8/8/8/2b5/3B3p/4K3 w - - 0 1", "d2", "e3", true),
+    ] {
+        let p = Position::from_fen(fen).unwrap();
+        let mv = ordinary(from, to);
+        let king = p.king_known(p.side);
+        assert!(!crate::movegen::in_check(&p, p.side));
+        assert_eq!(crate::attacks::QChecks::unsafe_ordinary(&p, king, mv), unsafe_move);
+        let other = mirror(&p);
+        let reflected = Move::new(Square(mv.from().0 ^ 56), Square(mv.to().0 ^ 56), MoveKind::Ordinary);
+        let king = other.king_known(other.side);
+        assert_eq!(crate::attacks::QChecks::unsafe_ordinary(&other, king, reflected), unsafe_move);
+    }
+}
+
+#[test]
+fn direct_routes_require_a_single_checker_and_handle_joins() {
+    for (fen, token, expected) in [
+        ("4k3/8/2p5/8/4B3/8/8/K3R3 w - - 0 1", "e4c6", None), // direct + discovered
+        ("4k3/1p6/8/8/4B3/8/8/K3R3 w - - 0 1", "e4b7", None), // discovered
+        ("4k3/8/8/8/8/8/8/K3R3 w - - 0 1", "e1e2", None), // already attacked
+        ("4k3/8/2p5/8/4B3/8/8/K7 w - - 0 1", "e4c6", Some(true)),
+        ("4k3/1p6/8/8/4B3/8/8/K7 w - - 0 1", "e4b7", Some(false)),
+    ] {
+        let p = Position::from_fen(fen).unwrap();
+        let mut list = MoveList::new();
+        let checks = super::generate_for_search(&p, &mut list, true);
+        let mv = *list.as_slice().iter().find(|m| m.to_string() == token).unwrap();
+        assert_eq!(checks.tactical(&p, mv, p.king_known(p.side.opponent())), expected);
+    }
+}
+
+#[test]
+fn single_recapture_matches_filtered_coordinate_generation() {
+    let mut covered = [false; 4];
+    for fen in [
+        "1r2k3/P7/8/8/8/8/4P3/4K3 w - - 0 1", // queen promotion capture
+        "4r2k/8/8/8/8/8/3nR3/4K3 w - - 0 1", // two attackers, one pinned
+        "4r2k/8/8/8/8/8/2p1R3/4K3 w - - 0 1", // only pinned rook
+        "7k/8/8/3pP3/8/8/8/K7 w - d6 0 1",   // EP target must fall back
+        "7k/8/8/8/8/8/1r6/K7 w - - 0 1",     // king recapture
+        "r3k2r/ppp2ppp/2n1bn2/3qp3/3PP3/2N1BN2/PPP2PPP/R2Q1RK1 w kq - 0 1",
+    ] {
+        let position = Position::from_fen(fen).unwrap();
+        for p in [position, mirror(&position), reversed_chronology(position)] {
+            let all = legacy(&p);
+            let mut actual = seeded_list();
+            for previous in [None, Some(Move::NONE)] {
+                actual.len = MOVE_CAPACITY;
+                assert!(super::single_recapture(&p, previous, &mut actual));
+                assert_eq!(actual.len, 0);
+            }
+            for i in 0..64 {
+                let previous = Some(Move::new(Square(i ^ 1), Square(i), MoveKind::Ordinary));
+                let expected: Vec<_> = all.iter().copied()
+                    .filter(|m| crate::quiescence_policy::is_recapture(m, previous)).collect();
+                let victim = p.board[i as usize];
+                actual.len = MOVE_CAPACITY;
+                let shortened = super::single_recapture(&p, previous, &mut actual);
+                if victim.is_empty() || victim.color() == p.side {
+                    assert!(!shortened);
+                } else if expected.len() > 1 {
+                    assert!(!shortened);
+                    covered[0] = true;
+                } else {
+                    assert!(shortened);
+                    assert_eq!(actual.as_slice(), expected.as_slice(), "{fen} target={i}");
+                    if let Some(&m) = expected.first() {
+                        covered[1] |= matches!(m.kind(), MoveKind::Promotion(PieceKind::Queen));
+                        covered[2] |= crate::movegen::in_check(&p.played_unchecked(m), p.side);
+                    } else {
+                        covered[3] = true;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(covered, [true; 4]);
 }

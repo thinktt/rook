@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+id=$1
+dir=$PWD/gen$id
+./build gen$id "$2" gen
+test ! -e STOP
+LLVM_PROFILE_FILE="$dir/raw/native-%p.profraw" replay/run --output "$dir/training" --engine gen="$dir/bin" > "$dir/training.log" 2>&1
+taskset -c 0-5,8-13 node replay/verify.mjs "$dir/training" > "$dir/check"
+python3 - "$dir" <<'PY'
+from pathlib import Path
+import sys,json
+d=Path(sys.argv[1])
+pids={json.loads(p.read_text())['native_pid'] for p in (d/'training').glob('*.native.json')}
+if len(pids)!=54 or {f'native-{pid}.profraw' for pid in pids}!={p.name for p in (d/'raw').iterdir()}:
+    raise ValueError('training profile count or PID mismatch')
+PY
+sha256sum "$dir"/raw/* > "$dir/raw.sha"
+merger=/usr/bin/llvm-profdata-19
+if [[ -n ${ROOK_RUST99_ROOT:-} ]]; then
+    tc=$(realpath -e "$ROOK_RUST99_ROOT")
+    export LD_LIBRARY_PATH="$tc/lib/x86_64-linux-gnu:$tc/lib/llvm-22/lib"
+    merger="$tc/bin/llvm-profdata-22"
+    [[ "$("$merger" --version)" == *"LLVM version 22.1.8"* ]]
+fi
+"$merger" --version > "$dir/merger.version"
+sha256sum "$merger" > "$dir/merger.sha"
+taskset -c 0-5,8-13 "$merger" merge -j 1 "$dir"/raw/* -o "$dir/train.profdata"
+./build p$id "$dir" pgo "$dir/train.profdata"
+cmp "$dir/sources" "p$id/sources"
+grep -iE 'mismatch|no profile data|stale' "p$id/log" |grep -v 'Running ' && exit 1
+echo "ready p$id"

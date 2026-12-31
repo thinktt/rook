@@ -1,4 +1,7 @@
 //! Compact placement and chronology kernel. Move geometry is caller-validated.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+mod lanes;
+mod delta;
 use crate::attacks::AttackBits;
 use crate::identity::{self, Fingerprints};
 use crate::types::{Color, Move, MoveKind, Piece, PieceKind, Square};
@@ -178,6 +181,39 @@ impl Position {
         self.attack_bits.planes()
     }
 
+    /// Only on maintained descendants of an admitted position. King is the
+    /// sole piece with both tag bits set and the final live entry per side.
+    #[inline]
+    pub(crate) fn king_known(&self, color: Color) -> Square {
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let list = &self.squares[color.index()];
+            let len = lanes::locate(list, Square(NO_SQUARE)).min(16);
+            list[len - 1]
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+        {
+            self.piece_squares(color, PieceKind::King)[0]
+        }
+    }
+
+    /// For callers already using the tag planes of an admitted position.
+    /// Only the king tag has both middle bits set, with one king per side.
+    /// List-only callers can keep using king_known independently of planes.
+    #[inline]
+    pub(crate) fn plane_king(&self, color: Color) -> Square {
+        let [_, b, c, black] = *self.attack_planes();
+        let ours = if color == Color::White { !black } else { black };
+        let king = b & c & ours;
+        debug_assert_eq!(king.count_ones(), 1);
+        Square((king.trailing_zeros() & 63) as u8)
+    }
+
+    #[inline]
+    pub(crate) fn king_for_search(&self, color: Color, coherent: bool) -> Square {
+        if coherent { self.plane_king(color) } else { self.piece_squares(color, PieceKind::King)[0] }
+    }
+
     #[inline]
     fn group_start(&self, color: Color, kind: PieceKind) -> usize {
         self.counts[color.index()][..kind.index()]
@@ -198,7 +234,13 @@ impl Position {
         self.counts[color.index()].iter().map(|&n| n as usize).sum()
     }
 
-    fn locate(&self, piece: Piece, square: Square) -> usize {
+    #[inline]
+    fn locate<const COHERENT: bool>(&self, piece: Piece, square: Square) -> usize {
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+        if COHERENT {
+            return lanes::locate(&self.squares[piece.color().index()], square);
+        }
+
         self.group_start(piece.color(), piece.kind())
             + self
                 .piece_squares(piece.color(), piece.kind())
@@ -207,9 +249,16 @@ impl Position {
                 .expect("source absent from ordered list")
     }
 
-    fn remove_ordered(&mut self, piece: Piece, square: Square) {
+    #[inline]
+    fn remove_ordered<const COHERENT: bool>(&mut self, piece: Piece, square: Square) {
         let color = piece.color();
-        let index = self.locate(piece, square);
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
+        if COHERENT {
+            lanes::remove(&mut self.squares[color.index()], square);
+            self.counts[color.index()][piece.kind().index()] -= 1;
+            return;
+        }
+        let index = self.locate::<false>(piece, square);
         let len = self.piece_count(color);
         self.squares[color.index()].copy_within(index + 1..len, index);
         self.squares[color.index()][len - 1] = Square(NO_SQUARE);
@@ -265,14 +314,22 @@ impl Position {
         let victim = self.board[behind.0 as usize];
         assert_eq!(victim, Piece::new(self.side.opponent(), PieceKind::King));
         let mut next = *self;
-        next.remove_ordered(victim, behind);
+        next.remove_ordered::<false>(victim, behind);
         next.set_square(behind, Piece::EMPTY);
         next.apply_unchecked(movement);
         next
     }
 
     /// Caller guarantees geometry, king safety and promotion/castling admission.
+    #[inline]
     pub fn apply_unchecked(&mut self, movement: Move) {
+        self.apply_impl::<false>(movement);
+    }
+
+    /// COHERENT is supplied only for search-owned children of a validated
+    /// root. Public placement changes keep the original typed list checks.
+    #[inline]
+    pub(crate) fn apply_impl<const COHERENT: bool>(&mut self, movement: Move) {
         let from = movement.from();
         let to = movement.to();
         let piece = self.board[from.0 as usize];
@@ -296,8 +353,10 @@ impl Position {
                 PieceKind::King,
                 "king-victim continuation requires the cold ingress path"
             );
-            self.remove_ordered(victim, victim_square);
-            self.set_square(victim_square, Piece::EMPTY);
+            self.remove_ordered::<COHERENT>(victim, victim_square);
+            if !COHERENT || victim_square != to {
+                self.set_square(victim_square, Piece::EMPTY);
+            }
         }
         let resulting_piece = match movement.kind() {
             MoveKind::Promotion(promoted) => {
@@ -306,19 +365,34 @@ impl Position {
                     promoted,
                     PieceKind::Knight | PieceKind::Bishop | PieceKind::Rook | PieceKind::Queen
                 ));
-                self.remove_ordered(piece, from);
+                self.remove_ordered::<COHERENT>(piece, from);
                 let result = Piece::new(color, promoted);
                 self.append_ordered(result, to);
                 result
             }
             _ => {
-                let index = self.locate(piece, from);
-                self.squares[color.index()][index] = to;
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                if COHERENT {
+                    lanes::move_square(&mut self.squares[color.index()], from, to);
+                } else {
+                    let index = self.locate::<false>(piece, from);
+                    self.squares[color.index()][index] = to;
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                {
+                    let index = self.locate::<COHERENT>(piece, from);
+                    self.squares[color.index()][index] = to;
+                }
                 piece
             }
         };
-        self.set_square(from, Piece::EMPTY);
-        self.set_square(to, resulting_piece);
+        let removed = if COHERENT {
+            self.relocate(from, to, piece, resulting_piece)
+        } else {
+            self.set_square(from, Piece::EMPTY);
+            self.set_square(to, resulting_piece);
+            rights_mask(from) | rights_mask(to)
+        };
         if movement.kind() == MoveKind::Castle {
             debug_assert_eq!(kind, PieceKind::King);
             let base = if color == Color::White { 0 } else { 56 };
@@ -328,12 +402,12 @@ impl Position {
                 (Square(base), Square(base + 3))
             };
             let rook = Piece::new(color, PieceKind::Rook);
-            let index = self.locate(rook, rook_from);
+            let index = self.locate::<COHERENT>(rook, rook_from);
             self.squares[color.index()][index] = rook_to;
             self.set_square(rook_from, Piece::EMPTY);
             self.set_square(rook_to, rook);
         }
-        self.rights &= !(rights_mask(from) | rights_mask(to));
+        self.rights &= !removed;
         self.ep = NO_SQUARE;
         if kind == PieceKind::Pawn && from.0.abs_diff(to.0) == 16 {
             let enemy_pawn = Piece::new(color.opponent(), PieceKind::Pawn);
@@ -518,7 +592,7 @@ fn parse_rights(text: &str) -> Result<u8, String> {
     Ok(result)
 }
 #[inline]
-fn rights_mask(square: Square) -> u8 {
+pub(crate) const fn rights_mask(square: Square) -> u8 {
     match square.0 {
         0 => WHITE_QUEENSIDE,
         4 => WHITE_QUEENSIDE | WHITE_KINGSIDE,
@@ -530,14 +604,14 @@ fn rights_mask(square: Square) -> u8 {
     }
 }
 #[inline]
-fn starting_credit(square: Square, piece: Piece) -> u8 {
+const fn starting_credit(square: Square, piece: Piece) -> u8 {
     if piece.is_empty() {
         return 0;
     }
     let kind = piece.kind();
     let rank = square.rank();
     let file = square.file();
-    let home = if piece.color() == Color::White { 0 } else { 7 };
+    let home = if matches!(piece.color(), Color::White) { 0 } else { 7 };
     if rank == home {
         return match (kind, file) {
             (PieceKind::Rook, 0 | 7)
@@ -547,7 +621,7 @@ fn starting_credit(square: Square, piece: Piece) -> u8 {
             _ => 0,
         };
     }
-    if kind == PieceKind::Pawn && rank == if home == 0 { 1 } else { 6 } && (file == 3 || file == 4)
+    if matches!(kind, PieceKind::Pawn) && rank == if home == 0 { 1 } else { 6 } && (file == 3 || file == 4)
     {
         1
     } else {
@@ -587,6 +661,33 @@ mod tests {
             assert_consistent(&pos);
         }
         assert!(Position::from_fen("7k/8/8/8/8/QQQQQQQQ/QQQQQQQQ/K7 w - - 0 1").is_err());
+    }
+
+    #[test]
+    fn physical_kings_match_both_inventories_and_fallback_ignores_stale_planes() {
+        let base = Position::from_fen("7k/8/8/8/8/8/8/K7 w - - 0 1").unwrap();
+        for white in 0..64 {
+            for black in 0..64 {
+                if white == black {
+                    continue;
+                }
+                let mut pos = base;
+                pos.board.fill(Piece::EMPTY);
+                for (side, square) in [(Color::White, white), (Color::Black, black)] {
+                    pos.board[square] = Piece::new(side, PieceKind::King);
+                    pos.squares[side.index()][0] = Square(square as u8);
+                }
+                // Before recomputation the lists are current and planes can be stale.
+                for side in [Color::White, Color::Black] {
+                    assert_eq!(pos.king_for_search(side, false), pos.king_known(side));
+                }
+                pos.recompute_derived();
+                pos.validate().unwrap();
+                for side in [Color::White, Color::Black] {
+                    assert_eq!(pos.king_for_search(side, true), pos.king_known(side));
+                }
+            }
+        }
     }
 
     #[test]

@@ -443,6 +443,8 @@ pub fn rook_against_pawns(position: &Position, side: Color, score: i32, checked:
     score
 }
 
+// Keep the late endgame rules out of the recursive WASM function bodies.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn adjust(
     position: &Position,
     score: i32,

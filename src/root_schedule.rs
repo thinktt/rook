@@ -29,8 +29,29 @@ pub const fn policy(search_count: u64) -> Policy {
 /// The first candidate stays pinned; equal-effort tail rows keep their order.
 pub fn order_tail(rows: &mut [Row], selected: Policy) {
     if selected == Policy::Restricted && rows.len() > 1 {
-        rows[1..].sort_by_key(|row| std::cmp::Reverse(row.work));
+        let tail = &mut rows[1..];
+        if tail.len() > 64 {
+            long_tail(tail);
+            return;
+        }
+        // The first row is outside this slice. Moving only strictly
+        // smaller work counts keeps ties in their original visit order.
+        for i in 1..tail.len() {
+            let entry = tail[i];
+            let mut j = i;
+            while j > 0 && tail[j - 1].work < entry.work {
+                tail[j] = tail[j - 1];
+                j -= 1;
+            }
+            tail[j] = entry;
+        }
     }
+}
+
+// Keep the general stable sort out of the usual short-list path.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn long_tail(rows: &mut [Row]) {
+    rows.sort_by_key(|row| std::cmp::Reverse(row.work));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,5 +419,42 @@ mod supplied_tests {
         assert_eq!(out.search_count,25019);
         assert_eq!(out.ranked.iter().map(|r|(r.id,r.score,r.work)).collect::<Vec<_>>(),
             [(0,10,103),(2,10,312),(1,-7,204)]);
+    }
+}
+
+#[test]
+fn root_tail_keeps_pinned_head_and_stable_full_width_work_order() {
+    for n in 0..=128 {
+        let source: Vec<Row> = (0..n).map(|i| Row {
+            id: i, score: -(i as i32),
+            work: [0, u64::MAX, 1 << 40, 2, u64::MAX - 1, 2, 0][(i as usize * 3) % 7],
+        }).collect();
+        for policy in [Policy::Restricted, Policy::Unrestricted] {
+            let mut rows = source.clone();
+            let mut expected = source.clone();
+            if policy == Policy::Restricted && expected.len() > 1 {
+                expected[1..].sort_by_key(|row| std::cmp::Reverse(row.work));
+            }
+            order_tail(&mut rows, policy);
+            assert_eq!(rows, expected);
+        }
+    }
+}
+
+#[test]
+fn late_tail_preserves_rank_on_work_ties_across_sort_boundary() {
+    for n in [65u16, 66] {
+        let base = 1u64 << 53;
+        let mut rows = vec![Row { id: 0, score: 19, work: 0 }];
+        rows.extend((1..n).rev().map(|id| Row {
+            id, score: -(id as i32), work: base + u64::from(id % 2),
+        }));
+        let source = rows.clone();
+        let expected = source[..1].iter().chain(source[1..].iter().filter(|r| r.id % 2 == 1))
+            .chain(source[1..].iter().filter(|r| r.id % 2 == 0)).copied().collect::<Vec<_>>();
+        order_tail(&mut rows, policy(24999));
+        assert_eq!(rows, source);
+        order_tail(&mut rows, policy(25000));
+        assert_eq!(rows, expected);
     }
 }

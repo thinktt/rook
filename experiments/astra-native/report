@@ -1,0 +1,20 @@
+#!/usr/bin/python3
+import sys,json,statistics as st
+from pathlib import Path
+for arg in sys.argv[1:]:
+ d=Path(arg)
+ result=json.loads((d/'summary.json').read_bytes())
+ docs=list(map(json.loads,(d/'runs.jsonl').read_text().splitlines()))
+ assert result['complete'] and result['runs']==len(docs)
+ def busy(snapshot):
+  l=list(map(int,snapshot['cpu'][1].split()[1:]))
+  return sum(l[:3]+l[5:8])
+ print(arg,len(docs),'sibling busy ticks',busy(docs[-1]['after'])-busy(docs[0]['before']))
+ for key in result['totals']:
+  rows=[x for x in docs if x['key']==key and not x['warmup']]
+  ids=sorted(set(x['id'] for x in rows))
+  def med(metric):return [st.median(x[metric] for x in rows if x['id']==i) for i in ids]
+  cpu=med('cpu_s')
+  if key==next(iter(result['totals'])):base=cpu
+  ratios=[x/y for x,y in zip(cpu,base)]
+  print('%6s sum CPU %.6f wall %.6f change %+.3f%% median %+.3f%% faster %d/%d worst %s %+.2f%% posts %d'%(key,sum(cpu),sum(med('wall_s')),100*(sum(cpu)/sum(base)-1),100*(st.median(ratios)-1),sum(x<1 for x in ratios),len(ids),ids[ratios.index(max(ratios))],100*(max(ratios)-1),sum(x['posts'] for x in rows)))

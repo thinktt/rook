@@ -46,6 +46,44 @@ impl Node {
     }
 
     pub fn child(&self, root: &RootContext, movement: Move) -> Self {
+        self.child_impl::<false>(root, movement)
+    }
+
+    #[inline]
+    pub(crate) fn child_for_search(&self, root: &RootContext, movement: Move, coherent: bool) -> Self {
+        if coherent {
+            self.child_impl::<true>(root, movement)
+        } else {
+            self.child(root, movement)
+        }
+    }
+
+    /// An owned search binds its signed square adjustments at the root.
+    /// Public and untrusted callers continue to read the supplied context.
+    #[inline]
+    pub(crate) fn search_transition(
+        &self,
+        root: &RootContext,
+        movement: Move,
+        coherent: bool,
+        prices: &crate::tactical::QPrices,
+    ) -> Self {
+        if coherent {
+            self.transition::<true>(movement, |piece, sq| prices.square_value(piece.0, sq))
+        } else {
+            self.child_for_search(root, movement, false)
+        }
+    }
+
+    fn child_impl<const COHERENT: bool>(&self, root: &RootContext, movement: Move) -> Self {
+        self.transition::<COHERENT>(movement, |piece, sq| square_value(root, piece, sq))
+    }
+
+    fn transition<const COHERENT: bool>(
+        &self,
+        movement: Move,
+        value: impl Fn(Piece, Square) -> i32,
+    ) -> Self {
         let moving = self.position.board[movement.from().0 as usize];
         let victim_square = if movement.kind() == MoveKind::EnPassant {
             Square(if moving.color() == Color::White {
@@ -62,9 +100,9 @@ impl Node {
             _ => moving,
         };
         let mut nonking = self.retained.nonking_squares
-            - square_value(root, moving, movement.from())
-            - square_value(root, victim, victim_square)
-            + square_value(root, promoted, movement.to());
+            - value(moving, movement.from())
+            - value(victim, victim_square)
+            + value(promoted, movement.to());
         if movement.kind() == MoveKind::Castle {
             let home = if moving.color() == Color::White {
                 0
@@ -78,10 +116,12 @@ impl Node {
             };
             let rook = Piece::new(moving.color(), PieceKind::Rook);
             nonking +=
-                square_value(root, rook, Square(to)) - square_value(root, rook, Square(from));
+                value(rook, Square(to)) - value(rook, Square(from));
         }
+        let mut position = self.position;
+        position.apply_impl::<COHERENT>(movement);
         Self {
-            position: self.position.played_unchecked(movement),
+            position,
             retained: Retained {
                 nonking_squares: nonking,
                 age: self.retained.age.wrapping_add(1),
@@ -268,6 +308,9 @@ pub struct FastDetails {
     pub finished: endgame::Finished,
 }
 
+mod packed_map;
+mod placement;
+
 pub struct Evaluator<const DIAGNOSTICS: bool = true> {
     pub root: RootContext,
     pub parameters: Parameters,
@@ -275,6 +318,8 @@ pub struct Evaluator<const DIAGNOSTICS: bool = true> {
     pub variation_range: u32,
     weights: Weights,
     pawns: PawnCache,
+    placement: placement::Cache,
+    pub(crate) material: crate::evaluation::MaterialTable,
     pub stats: EvalStats,
 }
 
@@ -289,6 +334,8 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             draw_preference,
             variation_range,
             pawns: PawnCache::new(),
+            placement: placement::Cache::default(),
+            material: crate::evaluation::MaterialTable::EMPTY,
             stats: EvalStats::default(),
         }
     }
@@ -300,6 +347,8 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             self.variation_range,
         ) = self.parameters.bind(position);
         self.pawns.clear();
+        if !DIAGNOSTICS { self.placement.bind(); }
+        self.material = crate::evaluation::MaterialTable::EMPTY;
         self.stats = EvalStats::default();
     }
 
@@ -336,8 +385,64 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
     }
 
     pub fn full(&mut self, node: &mut Node, influence: &Influence, in_check: bool) -> Evaluation {
-        self.full_impl::<false, _, _>(node, influence, in_check, |_| {}, |_| {})
+        self.full_impl::<false, _, _>(false, node, influence, in_check, false, None, |_| {}, |_| {})
     }
+    #[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
+    pub(crate) fn full_for_search(
+        &mut self, node: &mut Node, influence: &Influence, in_check: bool, coherent_geometry: bool,
+    ) -> Evaluation {
+        self.full_impl::<false, _, _>(false, node, influence, in_check, coherent_geometry, None, |_| {}, |_| {})
+    }
+    /// Coherent SIMD searches consume planes generated here or unpack
+    /// the exact supplied profile bytes. Only maps generated in this call
+    /// can use placement reuse. Other targets read the byte map directly.
+    #[inline]
+    pub(crate) fn full_from_scratch(
+        &mut self, node: &mut Node, scratch: &mut Option<Influence>,
+        in_check: bool, coherent: bool,
+    ) -> Evaluation {
+        if coherent {
+            self.owned_scratch::<true>(node, scratch, in_check)
+        } else {
+            self.owned_scratch::<false>(node, scratch, in_check)
+        }
+    }
+
+    #[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), inline(never))]
+    #[cfg_attr(not(all(target_arch = "wasm32", target_feature = "simd128")), inline(always))]
+    fn owned_scratch<const TRUSTED: bool>(
+        &mut self, node: &mut Node, scratch: &mut Option<Influence>, in_check: bool,
+    ) -> Evaluation {
+        let coherent = TRUSTED;
+        let generated = coherent && scratch.is_none();
+        if !cfg!(all(target_arch = "wasm32", target_feature = "simd128")) || !coherent {
+            let map = self.ensure_influence_for_search(&node.position, scratch, coherent);
+            return self.full_impl::<false, _, _>(generated, node, map, in_check, coherent, None, |_| {}, |_| {});
+        }
+        let mut profiles;
+        let map = match scratch {
+            Some(map) => {
+                profiles = packed_map::unpack(map);
+                map
+            }
+            None => {
+                profiles = [[0; 8]; 2];
+                let map = scratch.insert(crate::influence::build_with_planes(
+                    &node.position, Some(&mut profiles),
+                ));
+                #[cfg(test)]
+                COHERENT_BUILDS.with(|count| count.set(count.get() + 1));
+                if DIAGNOSTICS {
+                    self.stats.influence_builds += 1;
+                }
+                map
+            }
+        };
+        self.full_impl::<false, _, _>(
+            generated, node, map, in_check, true, Some(&profiles), |_| {}, |_| {},
+        )
+    }
+
     /// Cold component observation; the default monomorph has a zero-sized no-op observer.
     pub fn full_observed<F: FnOnce(Components)>(
         &mut self,
@@ -346,7 +451,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         in_check: bool,
         observer: F,
     ) -> Evaluation {
-        self.full_impl::<false, _, _>(node, influence, in_check, observer, |_| {})
+        self.full_impl::<false, _, _>(false, node, influence, in_check, false, None, observer, |_| {})
     }
     pub fn fresh_observed<F: FnOnce(Components)>(
         &mut self,
@@ -355,7 +460,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         in_check: bool,
         observer: F,
     ) -> Evaluation {
-        self.full_impl::<true, _, _>(node, influence, in_check, observer, |_| {})
+        self.full_impl::<true, _, _>(false, node, influence, in_check, false, None, observer, |_| {})
     }
     /// Forced-fresh observation includes the single native finishing result.
     /// Ordinary calls retain statically dispatched, zero-sized no-op observers.
@@ -366,7 +471,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         in_check: bool,
         observer: F,
     ) -> Evaluation {
-        self.full_impl::<true, _, _>(node, influence, in_check, |_| {}, observer)
+        self.full_impl::<true, _, _>(false, node, influence, in_check, false, None, |_| {}, observer)
     }
     /// Ordinary full selection, including the actual cache identity-match flag.
     pub fn full_detailed_observed<F: FnOnce(FullDetails)>(
@@ -376,35 +481,54 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         in_check: bool,
         observer: F,
     ) -> Evaluation {
-        self.full_impl::<false, _, _>(node, influence, in_check, |_| {}, observer)
+        self.full_impl::<false, _, _>(false, node, influence, in_check, false, None, |_| {}, observer)
     }
     fn full_impl<const FRESH: bool, F: FnOnce(Components), D: FnOnce(FullDetails)>(
         &mut self,
+        generated: bool,
         node: &mut Node,
         influence: &Influence,
         in_check: bool,
+        coherent_geometry: bool,
+        profiles: Option<&[[u64; 8]; 2]>,
         observer: F,
         details: D,
     ) -> Evaluation {
         let position = &node.position;
         let phase = position.phase();
-        let material = self.root.material(position);
-        let selected = if FRESH {
-            pawn_structure::Selection {
-                structure: pawn_structure::fresh(position, influence, [1024; 2]),
-                reused: false,
-            }
+        let material = self.material_for_search(position, coherent_geometry);
+        let (pawn, progress, reused) = if coherent_geometry && !FRESH {
+            let (retained, reused) = self.pawns.for_search(position, influence, profiles);
+            let terms = pawn_terms::from_retained(position, influence, retained, phase);
+            let progress = if phase.middlegame == 0 && phase.endgame == 0 {
+                0
+            } else {
+                pawn_progress::weighted_retained(
+                    position, influence, retained, phase, material, self.weights.progress,
+                )
+            };
+            (terms, progress, reused)
         } else {
-            self.pawns.select(position, influence)
+            let selected = if FRESH {
+                pawn_structure::Selection {
+                    structure: pawn_structure::fresh(position, influence, [1024; 2]),
+                    reused: false,
+                }
+            } else {
+                self.pawns.select(position, influence)
+            };
+            let terms = pawn_terms::compute_with_phase(position, influence, &selected.structure, phase);
+            let progress = if phase.middlegame == 0 && phase.endgame == 0 {
+                0
+            } else {
+                pawn_progress::selected(
+                    position, influence, &selected.structure, phase, material, self.weights.progress,
+                ).weighted
+            };
+            (terms, progress, selected.reused)
         };
-        let pawn = pawn_terms::compute(position, influence, &selected.structure);
-        let activity = activity::compute(position, influence, material, self.weights.mobility);
-        let shelter = shelter::compute(
-            position,
-            influence,
-            activity.pressure,
-            material,
-            self.weights.shelter,
+        let terms = placement::Terms::evaluate(
+            generated, &mut self.placement, position, influence, material, &self.weights, coherent_geometry, phase, profiles,
         );
         let structure = pawn_progress::structure_weighted(
             phase,
@@ -412,27 +536,15 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             pawn.piece,
             self.weights.structure,
         );
-        // This producer has no state or charged relation work. At a zero final
-        // phase factor, its weighted result is identically zero.
-        let progress = if phase.middlegame == 0 && phase.endgame == 0 {
-            0
+        let patterns = if coherent_geometry {
+            positional_terms::search_patterns(position, phase)
         } else {
-            pawn_progress::selected(
-                position,
-                influence,
-                &selected.structure,
-                phase,
-                material,
-                self.weights.progress,
-            )
-            .weighted
+            positional_terms::patterns(position)
         };
-        let central = positional_terms::central(influence, phase, self.weights.central);
-        let patterns = positional_terms::patterns(position);
         let tempo = if in_check {
             0
         } else {
-            let magnitude = ((activity.pieces[position.side.index()] as i64 + 140)
+            let magnitude = ((terms.pieces[position.side.index()] as i64 + 140)
                 * (5 * phase.opening as i64
                     + 4 * phase.middlegame as i64
                     + 2 * phase.endgame as i64)
@@ -448,12 +560,12 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             material,
             squares: self
                 .root
-                .square_balance_from(position, node.retained.nonking_squares),
+                .search_square_balance(position, node.retained.nonking_squares, phase, coherent_geometry),
             pawn_structure: structure,
             pawn_progress: progress,
-            activity: activity.weighted,
-            central: central.weighted,
-            shelter: shelter.weighted,
+            activity: terms.activity,
+            central: terms.central,
+            shelter: terms.shelter,
             bishops: patterns.bishop_coordination,
             patterns: patterns.opening,
             tempo,
@@ -461,10 +573,10 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         node.retained.positional = components.positional();
         node.retained.pawn_progress = progress;
         node.retained.age = 0;
-        let queries = pawn.relation_queries + activity.relation_queries;
+        let queries = pawn.relation_queries + terms.queries;
         if DIAGNOSTICS {
             self.stats.full += 1;
-            if selected.reused {
+            if reused {
                 self.stats.pawn_reuses += 1;
             } else {
                 self.stats.pawn_replacements += 1;
@@ -473,18 +585,19 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         self.stats.relation_queries += queries;
         observer(components);
         let base = components.base();
-        self.finish_observed(position, base, in_check, progress, queries, |finished| {
+        self.finish_observed(position, phase.endgame, base, in_check, progress, queries, |finished| {
             details(FullDetails {
                 components,
                 base,
                 finished,
-                pawn_entry_reused: selected.reused,
+                pawn_entry_reused: reused,
             });
         })
     }
     fn finish_observed<F: FnOnce(endgame::Finished)>(
         &self,
         position: &Position,
+        endgame_phase: u16,
         base: i32,
         checked: bool,
         progress: i32,
@@ -498,7 +611,7 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             self.root.side,
             self.variation_range,
             position.primary ^ position.secondary,
-            position.phase().endgame,
+            endgame_phase,
             checked,
             progress,
         );
@@ -508,11 +621,24 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
             lower: value.lower,
             upper: value.upper,
             relation_queries: queries,
-            late_endgame_applied: position.phase().endgame >= 192,
+            late_endgame_applied: endgame_phase >= 192,
         }
     }
+    #[inline]
+    fn material_for_search(&mut self, position: &Position, coherent: bool) -> i32 {
+        if coherent {
+            self.material.score(&self.root, position)
+        } else {
+            self.root.material(position)
+        }
+    }
+
+    pub(crate) fn fast_for_search(&mut self, node: &Node, in_check: bool, coherent: bool) -> Evaluation {
+        self.fast_impl(node, in_check, coherent, |_| {})
+    }
+
     pub fn fast(&mut self, node: &Node, in_check: bool) -> Evaluation {
-        self.fast_impl(node, in_check, |_| {})
+        self.fast_impl(node, in_check, false, |_| {})
     }
     /// Observe fast evaluation without influence construction or pawn selection.
     pub fn fast_detailed_observed<F: FnOnce(FastDetails)>(
@@ -521,12 +647,13 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         in_check: bool,
         observer: F,
     ) -> Evaluation {
-        self.fast_impl(node, in_check, observer)
+        self.fast_impl(node, in_check, false, observer)
     }
     fn fast_impl<F: FnOnce(FastDetails)>(
         &mut self,
         node: &Node,
         in_check: bool,
+        coherent: bool,
         observer: F,
     ) -> Evaluation {
         if DIAGNOSTICS {
@@ -540,14 +667,15 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         } else {
             -6
         };
-        let base = self.root.material(position)
+        let phase = position.phase();
+        let base = self.material_for_search(position, coherent)
             + self
                 .root
-                .square_balance_from(position, node.retained.nonking_squares)
+                .search_square_balance(position, node.retained.nonking_squares, phase, coherent)
             + node.retained.positional
             + node.retained.pawn_progress
             + tempo;
-        self.finish_observed(position, base, in_check, node.retained.pawn_progress, 0, |finished| {
+        self.finish_observed(position, phase.endgame, base, in_check, node.retained.pawn_progress, 0, |finished| {
             observer(FastDetails { base, finished });
         })
     }
@@ -668,15 +796,18 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
                 <= 1
         });
         if sparse {
-            let influence = self.ensure_influence_for_search(&node.position, scratch, coherent_geometry);
-            return Selection {
-                evaluation: if STAGES {
-                    self.full_stage_observed(node, influence, |stage| stage_observer(stage))
-                } else if OBSERVE {
-                    self.full_detailed_observed(node, influence, false, |details| full_observer(details))
+            let evaluation = if STAGES || OBSERVE {
+                let map = self.ensure_influence_for_search(&node.position, scratch, coherent_geometry);
+                if STAGES {
+                    self.full_stage_observed(node, map, |stage| stage_observer(stage))
                 } else {
-                    self.full(node, influence, false)
-                },
+                    self.full_detailed_observed(node, map, false, |details| full_observer(details))
+                }
+            } else {
+                self.full_from_scratch(node, scratch, false, coherent_geometry)
+            };
+            return Selection {
+                evaluation,
                 initially_full: true,
                 fast_score: None,
                 refreshed: false,
@@ -687,20 +818,20 @@ impl<const DIAGNOSTICS: bool> Evaluator<DIAGNOSTICS> {
         } else if OBSERVE {
             self.fast_detailed_observed(node, false, |details| fast_observer(details))
         } else {
-            self.fast(node, false)
+            self.fast_for_search(node, false, coherent_geometry)
         };
         let refresh = capture_exception || (lower - 250 < fast.score && fast.score < upper + 250);
-        let evaluation = if refresh {
-            let influence = self.ensure_influence_for_search(&node.position, scratch, coherent_geometry);
+        let evaluation = if !refresh {
+            fast
+        } else if STAGES || OBSERVE {
+            let map = self.ensure_influence_for_search(&node.position, scratch, coherent_geometry);
             if STAGES {
-                self.full_stage_observed(node, influence, |stage| stage_observer(stage))
-            } else if OBSERVE {
-                self.full_detailed_observed(node, influence, false, |details| full_observer(details))
+                self.full_stage_observed(node, map, |stage| stage_observer(stage))
             } else {
-                self.full(node, influence, false)
+                self.full_detailed_observed(node, map, false, |details| full_observer(details))
             }
         } else {
-            fast
+            self.full_from_scratch(node, scratch, false, coherent_geometry)
         };
         Selection {
             evaluation,
@@ -724,6 +855,111 @@ mod tests {
         let influence = Influence::build(&position);
         evaluator.full(&mut root, &influence, false);
         (evaluator, root)
+    }
+
+    #[test]
+    fn unpacked_custom_maps_match_byte_evaluation_with_warm_pawn_entries() {
+        fn compare<const D: bool>() {
+            let position = Position::from_fen(START).unwrap();
+            let mut actual = Evaluator::<D>::new(&position);
+            let mut control = Evaluator::<D>::new(&position);
+            let mut node = Node::root(position, &actual.root);
+            let mut other = node;
+            let before = coherent_build_count();
+            for base in 0..=255u8 {
+                let map = Influence {
+                    profiles: core::array::from_fn(|side| {
+                        core::array::from_fn(|sq| base.wrapping_add((137 * side + 71 * sq) as u8))
+                    }),
+                };
+                let profiles = packed_map::unpack(&map);
+                let checked = base & 1 == 0;
+                let observed = actual.full_impl::<false, _, _>(false,
+                    &mut node, &map, checked, true, Some(&profiles), |_| {}, |_| {},
+                );
+                let expected = control.full_for_search(&mut other, &map, checked, true);
+                assert_eq!((node, observed), (other, expected));
+                assert_eq!(actual.stats, control.stats);
+            }
+            assert_eq!(before, coherent_build_count());
+        }
+        compare::<false>();
+        compare::<true>();
+    }
+
+    #[test]
+    fn supplied_advance_threat_tracks_stale_structure_and_live_material() {
+        use crate::pawn_structure::Weakness;
+        let bare = Position::from_fen("7k/8/8/8/8/8/2PP4/K7 w - - 0 1").unwrap();
+        let knight = Position::from_fen("7k/8/8/8/7N/8/2PP4/K7 w - - 0 1").unwrap();
+        assert_ne!(bare.pawn, 0);
+        assert_eq!(bare.pawn, knight.pawn);
+        let mut conflict = bare;
+        conflict.pawn ^= 128;
+        let mut fast = Evaluator::<false>::new(&bare);
+        let mut direct = Evaluator::<false>::new(&bare);
+        for eval in [&mut fast, &mut direct] {
+            eval.begin_search(&bare);
+            eval.weights.structure = [0; 2];
+        }
+        for (p, threat, charged) in [
+            (bare, 64, 1), (knight, 63, 1), (conflict, 63, 0),
+            (knight, 63, 0), (bare, 64, 0), (conflict, 64, 1), (bare, 64, 1),
+        ] {
+            let mut map = Influence { profiles: [[0; 64]; 2] };
+            map.profiles[1][18] = threat;
+            let mut a = Node::root(p, &fast.root);
+            let mut b = a;
+            let mut scratch = Some(map);
+            let answer = fast.full_from_scratch(&mut a, &mut scratch, false, true);
+            let reference = direct.full_for_search(&mut b, &map, false, false);
+            assert_eq!((answer, a, fast.stats), (reference, b, direct.stats));
+            assert_eq!(scratch, Some(map));
+            let actual = fast.pawns.select(&p, &map);
+            let expected = direct.pawns.select(&p, &map);
+            assert!(actual.reused && expected.reused);
+            assert_eq!(actual.structure, expected.structure);
+            let descriptors = actual.structure.pawn_slice(Color::White);
+            assert_eq!(descriptors.iter().any(|d| d.weakness == Weakness::ExposedLevel), charged != 0);
+            assert_eq!(pawn_terms::compute(&p, &map, &actual.structure).relation_queries, charged);
+        }
+    }
+
+    #[test]
+    fn generated_and_prefilled_full_map_work_matches_separate_evaluation() {
+        compare_map_paths::<true>();
+        compare_map_paths::<false>();
+    }
+
+    fn compare_map_paths<const DIAGNOSTICS: bool>() {
+        for fen in [START, "8/8/3N1N2/2N1k1N1/8/2NP1PN1/3N1N2/K3Q3 b - - 0 1", "k7/8/8/8/8/8/8/KQR1R1R1 w - - 0 1",
+                    "5b1k/4q3/3p4/2R5/8/8/8/K7 b - - 0 1",
+                    "7k/p7/8/8/8/8/P7/K7 w - - 0 1"] {
+            let p = Position::from_fen(fen).unwrap();
+            let mut actual = Evaluator::<DIAGNOSTICS>::new(&p);
+            let mut control = Evaluator::<DIAGNOSTICS>::new(&p);
+            let mut a = Node::root(p, &actual.root);
+            let mut b = a;
+            for initial in [None, Some(Influence { profiles: [[255; 64], [0; 64]] }),
+                            Some(Influence::build(&p)), None] {
+                for coherent in [true, false] {
+                    for checked in [false, true] {
+                        let mut fresh = initial;
+                        let before = coherent_build_count();
+                        let observed = actual.full_from_scratch(&mut a, &mut fresh, checked, coherent);
+                        assert_eq!(coherent_build_count() - before,
+                                   u64::from(coherent && initial.is_none()));
+                        let mut separate = initial;
+                        let map = control.ensure_influence_for_search(&p, &mut separate, coherent);
+                        let expected = control.full_for_search(&mut b, map, checked, coherent);
+                        assert_eq!(observed, expected);
+                        assert_eq!(fresh, separate);
+                        assert_eq!(a, b);
+                        assert_eq!(actual.stats, control.stats);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

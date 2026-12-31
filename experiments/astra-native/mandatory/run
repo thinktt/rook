@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+"""Rook2 local diagnostic and unit regression. No timing or game checks."""
+import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, time
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+root = Path.home() / 'rook'
+use_local = os.environ.get('ROOK_RUST99_ROOT')
+tc = Path(use_local).resolve(strict=True) if use_local else Path('/usr')
+rustc = tc/'bin/rustc'
+cargo_bin = tc/'bin/cargo'
+spec = Path.home() / 'king-spec'
+manifest = spec / 'MANIFEST.sha256'
+conf = spec / 'conformance'
+runner = conf / 'run.mjs'
+selection = root / 'experiments/first-main-cutoff-correction/mandatory-completion/selected-fixtures.json'
+target = 'x86_64-unknown-linux-gnu'
+helpers = {0,1,2,3,4,5,8,9,10,11,12,13}
+os.sched_setaffinity(0, helpers & os.sched_getaffinity(0))
+if not __debug__:
+    raise RuntimeError('assertions required')
+
+def checkstop():
+    if (here.parent / 'STOP').exists():
+        raise RuntimeError('campaign STOP')
+
+def sha(f):
+    with Path(f).open('rb') as inp:
+        return hashlib.file_digest(inp, 'sha256').hexdigest()
+
+def save(path, obj):
+    with path.open('x') as f:
+        print(json.dumps(obj,indent=2),file=f)
+
+def files(base):
+    return [base/'Cargo.toml',base/'Cargo.lock',*sorted(p for p in (base/'src').rglob('*') if p.is_file())]
+
+def source_map(src,diag):
+    return {str(p.relative_to(base)):sha(p) for base,paths in [(src,files(src)),(diag,files(diag/'diagnostic'))] for p in paths}
+
+def execute(name, argv, timeout=600):
+    checkstop()
+    print(name,flush=True)
+    with (out/(name+'.stdout')).open('xb') as stdout, (out/(name+'.stderr')).open('xb') as stderr:
+        args=list(map(str,argv))
+        save(out/(name+'.argv.json'), args)
+        deadline=time.monotonic()+timeout
+        proc=subprocess.Popen(args, cwd=copy, env=env, stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True)
+        try:
+            while proc.poll() is None:
+                checkstop()
+                if time.monotonic()>deadline:
+                    raise TimeoutError(name)
+                time.sleep(.2)
+        except BaseException:
+            try: os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+            proc.wait()
+            raise
+    entry=dict(name=name, exit=proc.returncode, stdout_sha256=sha(stdout.name),stderr_sha256=sha(stderr.name))
+    with (out/'stages.jsonl').open('a') as f:
+        print(json.dumps(entry),file=f)
+    if proc.returncode:
+        raise RuntimeError(f"{name} exit {proc.returncode}, inspect {out}/{name}.stderr and .stdout")
+    return Path(stdout.name)
+
+def run():
+    checkstop()
+    sel=json.loads(selection.read_text())
+    req=sel['mandatoryInventory']
+    opt=sel['excludedOptionalFiles']
+    assert len(req)==115 and len(opt)==2 and sum(f['cases'] for f in req)==7673
+    assert sorted(f['path'] for f in req+opt)==sorted(str(p) for p in (conf/'fixtures').glob('*.json'))
+    assert set(sel['authority']['optionalOperations'])=={'output.analysisCandidateReport','search.analysisRootSequence'}
+    pins={f['path']:f['sha256'] for f in req+opt}
+    pins[str(conf/'README.md')]=sel['authority']['sha256']
+    published={str(spec / name):digest for digest,name in (line.split('  ',1) for line in manifest.read_text().splitlines())}
+    assert all(published[p]==digest for p,digest in pins.items())
+    pins[str(runner)]=published[str(runner)]
+    for file in [Path(__file__).resolve(),here/'verify.mjs',selection,spec/'SOURCE.yaml',manifest,'/usr/bin/node',cargo_bin,rustc]:
+        pins[str(file)]=sha(file)
+    def validate():
+        for path,digest in pins.items():
+            checkstop()
+            assert sha(path)==digest,path
+        assert source_map(src,root)==inputs==source_map(copy,copy)
+    inputs=source_map(src,root)
+    assert src != copy and not copy.is_relative_to(src/'src')
+    for part in inputs:
+        file=(root if part.startswith('diagnostic/') else src)/part
+        (copy/part).parent.mkdir(exist_ok=True,parents=True)
+        shutil.copyfile(file,copy/part)
+    validate()
+    shards=[]
+    n_bytes=0
+    for f in req:
+        size=Path(f['path']).stat().st_size
+        if not shards or n_bytes+size>32*1024**2:
+            shards.append([]);n_bytes=0
+        shards[-1].append(f['path']);n_bytes+=size
+    diag=out/'target'/target/'release/rook2-diag'
+    save(out/'plan.json',dict(src=str(src),overlay=str(root),inputs=inputs,dependencies=pins,helper_cpus=sorted(os.sched_getaffinity(0)),
+            environment=env,inventory=str(selection),shards=shards,diagnostic=str(diag),scope=f'Local {cpu} diagnostic build, debug tests, released fixtures only. No gameplay, timing or qualification.'))
+    compiler=execute('compiler',[rustc,'-Vv'])
+    if use_local:
+        assert Path(subprocess.check_output([rustc,'--print','sysroot'],env=env,text=True).strip())==tc
+        assert compiler.read_text().startswith('rustc 1.99.1 ') and 'LLVM version: 22.1.8' in compiler.read_text()
+    cargo=['--offline','--locked','--target',target,'--target-dir',out/'target','--jobs','4']
+    tests={}
+    for name,flags in [('core',['--lib']),('dev',['--bin','rook2-dev']),('adapter',['--manifest-path','diagnostic/Cargo.toml','--bin','rook2-diag'])]:
+        f=execute('test-'+name,[cargo_bin,'test',*cargo,*flags,'--','--test-threads=4'])
+        matches=re.findall(r'test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',f.read_text())
+        assert len(matches)==1 and int(matches[0])>0, name
+        tests[name]=int(matches[0])
+    execute('build',[cargo_bin,'build',*cargo,'--release','--manifest-path','diagnostic/Cargo.toml','--bin','rook2-diag','--verbose'])
+    image=sha(diag)
+    save(out/'artifact.json',{'sha256':image,'tests':tests})
+    for i,paths in enumerate(shards):
+        args=[option for p in paths for option in ['--fixtures',p]]
+        assert sha(diag)==image
+        execute(f'fixtures-{i}',['/usr/bin/node',runner,*args,'--',diag])
+        assert not (out/f'fixtures-{i}.stderr').stat().st_size
+    report=execute('check',['/usr/bin/node',here/'verify.mjs',out])
+    check=json.loads(report.read_text())
+    validate()
+    assert sha(diag)==image
+    assert check=={'pass':True,'files':115,'cases':7673,'operations':117}
+    checkstop()
+    return dict(**check,tests=tests,image=image,shards=len(shards),sourceFiles=len(inputs))
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('source',type=Path)
+    p.add_argument('output',type=Path)
+    args=p.parse_args()
+    cpu = os.environ.get('ROOK_EXPERIMENT_CPU', 'x86-64')
+    if cpu not in ('x86-64', 'x86-64-v3'):
+        raise ValueError('unsupported target CPU')
+    src=args.source.resolve(strict=True)
+    out=args.output.resolve()
+    copy=out/'source'
+    checkstop()
+    out.mkdir()
+    (out/'tmp').mkdir()
+    env=dict(PATH='/usr/bin:/bin',HOME=str(Path.home()),TMPDIR=str(out/'tmp'),CARGO_ENCODED_RUSTFLAGS=f'-C\x1ftarget-cpu={cpu}',LC_ALL='C.UTF-8')
+    if use_local:
+        env.update(PATH=f'{tc}/bin:/usr/bin:/bin',
+                   LD_LIBRARY_PATH=f'{tc}/lib/x86_64-linux-gnu:{tc}/lib/llvm-22/lib')
+    try:
+        result=run()
+    except BaseException as e:
+        save(out/'failure.json',{'failure':repr(e)})
+        raise
+    save(out/'result.json',result)
+    print(json.dumps(result))

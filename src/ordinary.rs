@@ -1,18 +1,26 @@
 //! Ordinary recursive policy with shared tactical, retained and learned state.
 //! Fixed-iteration and work-timed callers share this native recursive kernel.
+use crate::attacks::CheckMap;
 use crate::engine::Search;
+mod head;
+mod quiet;
+mod prune;
+#[cfg(test)]
+mod short;
 use crate::evaluator::{EvalStats, Node};
 use crate::first_iteration::Step;
 use crate::history::SearchHistory;
 use crate::influence::Influence;
 use crate::movegen::{self, MoveList};
-use crate::ordinary_policy::{self as policy, Extensions};
+use crate::ordinary_policy as policy;
+mod extensions;
+use extensions::Extensions;
 use crate::position::Position;
 use crate::quiescence::{Entry as TacticalEntry, Limits, Stats, Stopped, Work};
 use crate::quiescence_policy;
 use crate::remembered::{Bound, Query, Store};
 use crate::tactical;
-use crate::types::{Move, MoveKind, PieceKind};
+use crate::types::{Move, MoveKind};
 
 pub const FIDELITY: &str = "neutral-evaluation-ordinary-iterations-v2";
 
@@ -682,18 +690,22 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         }
     }
 
-    fn threat(&mut self, node: &Node, influence: &Influence) -> i32 {
-        let threat = policy::material_threat(
+    fn threat_if_quiet(
+        &mut self, node: &Node, previous: &Influence, influence: &Influence, coherent: bool,
+    ) -> Option<i32> {
+        let threat = policy::threat_if_quiet(
             &node.position,
             &self.evaluator.root,
+            previous,
             influence,
             node.retained.pawn_progress,
-        );
+            coherent,
+        )?;
         self.evaluator.stats.relation_queries += threat.queries;
         if DIAGNOSTICS {
             self.stats.material_threats += 1;
         }
-        threat.value
+        Some(threat.value)
     }
 
     /// Ordinary production and fixed-iteration callers retain full IIO.
@@ -707,6 +719,9 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         self.visit_ordinary_impl::<true>(node, history, request, previous)
     }
 
+    // Keep the typed call sites. Across a recursive call Wasm can pass
+    // these fields as values instead of two addresses into the frame.
+    #[inline(always)]
     pub(crate) fn visit_ordinary_impl<const ALLOW_IIO: bool>(
         &mut self,
         node: &mut Node,
@@ -714,6 +729,39 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         request: Request,
         previous: Predecessor<'_>,
     ) -> Result<i32, Stopped> {
+        // This is the only dynamic dispatch on ordinary recursion.
+        // Null searches, scout retries and real children all inherit
+        // the same placement permission. Separate ordering passes may
+        // enter here again.
+        if self.geometry_permission() {
+            self.ordinary_path::<ALLOW_IIO, true>(node, history, request, previous)
+        } else {
+            self.ordinary_path::<ALLOW_IIO, false>(node, history, request, previous)
+        }
+    }
+
+    #[inline(always)]
+    fn ordinary_path<const ALLOW_IIO: bool, const TRUSTED: bool>(
+        &mut self, node: &mut Node, history: &mut SearchHistory,
+        request: Request, previous: Predecessor<'_>,
+    ) -> Result<i32, Stopped> {
+        debug_assert_eq!(TRUSTED, self.geometry_permission());
+        self.visit_ordinary_frame::<ALLOW_IIO, TRUSTED>(
+            node, history, request.ply, request.depth, request.lower, request.upper,
+            request.previous_extension, request.iteration, request.checked,
+            previous.position, previous.influence, previous.checked, previous.movement,
+        )
+    }
+
+    #[inline(never)]
+    fn visit_ordinary_frame<const ALLOW_IIO: bool, const TRUSTED: bool>(
+        &mut self, node: &mut Node, history: &mut SearchHistory,
+        ply: usize, depth: i32, lower: i32, upper: i32, previous_extension: u8,
+        iteration: i32, checked: Option<bool>, position: &Position, influence: &Influence,
+        previous_checked: bool, movement: Option<Move>,
+    ) -> Result<i32, Stopped> {
+        let request = Request { ply, depth, lower, upper, previous_extension, iteration, checked };
+        let previous = Predecessor { position, influence, checked: previous_checked, movement };
         let p = request.ply;
         let target = p as i32 + request.depth;
         if policy::quiescence_handoff(request.depth, p, self.config.maximum_depth) {
@@ -740,17 +788,22 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
             self.stats.ordinary_nodes += 1;
         }
         self.pv_len[p] = 0;
-        let position = node.position;
-        let checked = request
-            .checked
-            .unwrap_or_else(|| movegen::in_check(&position, position.side));
-        if policy::early_draw(history,p,checked,self.config.analysis,request.upper,&mut self.learning) {
+        // Repetition and reversal ignore attacks except at exactly 100
+        // halfmoves. Keep the original eager read on untrusted geometry.
+        let coherent_geometry = TRUSTED;
+        let mut known = request.checked;
+        if known.is_none() && (!coherent_geometry || history.draw_requires_check()) {
+            known = Some(movegen::in_check_for_search(&node.position, coherent_geometry));
+        }
+        if policy::early_draw(
+            history, p, known.unwrap_or(false), self.config.analysis, request.upper, &mut self.learning,
+        ) {
             return Ok(0);
         }
         let table = self.remembered.as_mut().unwrap();
         let query = Query {
-            group: table.group_for(&position),
-            identity: position.secondary,
+            group: table.group_for(&node.position),
+            identity: node.position.secondary,
             ply: p as i32,
             target,
             lower: request.lower,
@@ -766,6 +819,8 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
             }
             return Ok(score);
         }
+        let position = &node.position;
+        let checked = known.unwrap_or_else(|| movegen::in_check_for_search(position, coherent_geometry));
         let mut preferred = remembered.move_hint;
         let mut quiet_checked = remembered.quiet_mate_checked;
         let adjustment = policy::selective_depth(
@@ -776,15 +831,14 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         )
         .adjustment;
         let mut scratch = None;
-        let coherent_geometry = self.geometry_permission();
         if policy::fast_admitted(
-            &position,
+            position,
             previous.position,
             previous.movement,
             request.depth,
             adjustment,
         ) {
-            let fast = self.evaluator.fast(node, checked);
+            let fast = self.evaluator.fast_for_search(node, checked, coherent_geometry);
             if let Some(adjusted) = policy::fast_cutoff_gate(
                 fast.score,
                 request.depth,
@@ -795,9 +849,9 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                     .movement
                     .is_some_and(|m| quiescence_policy::capture_exception(previous.position, &m)),
             ) {
-                let map = self.evaluator.ensure_influence_for_search(&position, &mut scratch, coherent_geometry);
-                if !policy::king_pressure(&position, previous.influence, map) {
-                    let trial = adjusted - self.threat(node, map);
+                let map = self.evaluator.ensure_influence_for_search(position, &mut scratch, coherent_geometry);
+                if let Some(threat) = self.threat_if_quiet(node, previous.influence, map, coherent_geometry) {
+                    let trial = adjusted - threat;
                     if trial >= request.upper {
                         if DIAGNOSTICS {
                             self.stats.fast_cutoffs += 1;
@@ -808,35 +862,47 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                 }
             }
         }
-        let map = self.evaluator.ensure_influence_for_search(&position, &mut scratch, coherent_geometry);
-        let evaluation = self.evaluator.full(node, map, checked);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (evaluation, map) = {
+            let evaluation = self.evaluator.full_from_scratch(node, &mut scratch, checked, coherent_geometry);
+            (evaluation, scratch.as_ref().unwrap())
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let (evaluation, map) = {
+            let map = self.evaluator.ensure_influence_for_search(position, &mut scratch, coherent_geometry);
+            (self.evaluator.full_for_search(node, map, checked, coherent_geometry), map)
+        };
         if DIAGNOSTICS {
             self.stats.late_endgame_evaluations += u64::from(evaluation.late_endgame_applied);
         }
+        // The evaluator only refreshes retained state. Reborrow after its mutable call.
+        let position = &node.position;
         let bounds = policy::evaluation_bounds(p as i32,target,evaluation.lower,evaluation.upper);
         let (effective_lower,effective_upper) = (bounds.lower,bounds.upper);
         if let Some(bound) = bounds.cutoff(request.lower,request.upper) {
             return Ok(bound.score());
         }
         let current = Predecessor {
-            position: &position,
+            position: position,
             influence: map,
             checked,
             movement: None,
         };
         if request.depth <= adjustment && evaluation.score >= request.upper && !checked {
-            let trial = if request.depth <= 2
-                && !previous.checked
-                && !policy::king_pressure(&position, previous.influence, map)
-            {
-                evaluation.score - self.threat(node, map) - if request.depth <= 1 { 25 } else { 40 }
+            let threat = if request.depth <= 2 && !previous.checked {
+                self.threat_if_quiet(node, previous.influence, map, coherent_geometry)
+            } else {
+                None
+            };
+            let trial = if let Some(value) = threat {
+                evaluation.score - value - if request.depth <= 1 { 25 } else { 40 }
             } else {
                 if DIAGNOSTICS {
                     self.stats.null_trials += 1;
                 }
                 let mut child = node.null_child();
                 history.push(&child.position, None);
-                let returned = self.visit_ordinary_impl::<ALLOW_IIO>(
+                let returned = self.ordinary_path::<ALLOW_IIO, TRUSTED>(
                     &mut child,
                     history,
                     Request {
@@ -862,8 +928,45 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
             }
         }
 
-        movegen::generate_legal(&position, &mut self.candidates[p]);
-        let count = self.candidates[p].len;
+        // Diagnostics require the full generated inventory count, including
+        // on cutoffs. At depth one neither mate probes nor IIO can run.
+        let quiet = if !DIAGNOSTICS
+            && coherent_geometry && !checked && request.depth == 1
+            && effective_lower <= request.lower && request.lower < request.upper
+        {
+            let estimate = policy::quiet_estimate(position, evaluation.score, node.retained.positional);
+            (estimate <= request.lower).then_some(estimate)
+        } else {
+            None
+        };
+        let mut prepared = if !DIAGNOSTICS
+            && quiet.is_none()
+            && coherent_geometry
+            && request.depth == 1
+            && !checked
+            && remembered.move_hint.is_none()
+        {
+            head::prepare(
+                position,
+                &self.evaluator.root,
+                map,
+                &self.learning,
+                request,
+                previous,
+                &mut self.candidates[p],
+            )
+        } else {
+            None
+        };
+        let deferred = prepared.is_some();
+        if !deferred {
+            if coherent_geometry {
+                movegen::generate_known(position, &mut self.candidates[p], checked);
+            } else {
+                movegen::generate_legal(position, &mut self.candidates[p]);
+            }
+        }
+        let mut count = self.candidates[p].len;
         if DIAGNOSTICS {
             self.stats.generated += count as u64;
         }
@@ -873,43 +976,58 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         if p as i32 - 9998 >= request.upper {
             return Ok(p as i32 - 9998);
         }
-        tactical::order_by(&mut self.candidates[p], &mut self.ordering, |movement| {
-            policy::priority(
-                &position,
-                &self.evaluator.root,
-                map,
-                &self.learning,
-                p,
-                remembered.move_hint,
-                movement,
-            )
-        });
-        self.extension_flags[p][..count].fill(0);
         let encoded = position.counts[position.side.index()][..5]
             .iter()
             .enumerate()
             .map(|(kind, &n)| (n as u32) << (4 * kind))
             .sum::<u32>();
-        if !quiet_checked
+        let scan_mates = !quiet_checked
             && !checked
             && p as i32 <= target / 2
             && p as i32 <= target - 3
-            && encoded >= 4112
-        {
+            && encoded >= 4112;
+        // Only depth one can reach the frontier here. Extensions cannot
+        // reduce depth. Other rows need a map only for the quiet-mate scan.
+        let checks = CheckMap::new(
+            position,
+            coherent_geometry && count > 1 && (request.depth == 1 || scan_mates),
+        );
+        let mut best = effective_lower;
+        if let Some(estimate) = quiet {
+            if count > 1 {
+                prepared = prune::filter(
+                    position, &self.evaluator.root, map, &self.learning, request,
+                    previous, &checks, remembered.move_hint, &mut self.candidates[p],
+                );
+                if prepared.is_some() {
+                    count = self.candidates[p].len;
+                    best = best.max(estimate);
+                }
+            }
+        }
+        if prepared.is_none() {
+            self.order_inventory(position, map, p, remembered.move_hint, coherent_geometry);
+        }
+        // Overlap the first table line with extension setup and check scans.
+        // Ordering may change the head later. This is only a cache hint.
+        if request.depth > 1 {
+            self.remembered.as_ref().unwrap().prefetch_move(position, self.candidates[p].moves[0]);
+        }
+        self.extension_flags[p][..count].fill(0);
+        if scan_mates {
             for index in 0..count {
                 let movement = self.candidates[p].moves[index];
                 if movement.kind() != MoveKind::Ordinary {
                     continue;
                 }
-                let projected = position.attack_view().projected(&position, movement);
-                let king = position.piece_squares(position.side.opponent(), PieceKind::King)[0];
-                if !projected.attacked(king, position.side) {
+                if !checks.ordinary(position, movement) {
                     continue;
                 }
                 if DIAGNOSTICS {
                     self.stats.mate_probes += 1;
                 }
-                let mut child = node.child(&self.evaluator.root, movement);
+                let mut child = *node;
+                self.advance_frame(&mut child, movement);
                 history.push(&child.position, Some(movement));
                 let returned = self.visit_q(
                     &mut child,
@@ -922,7 +1040,7 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                         upper: -8999,
                         analysis: self.config.analysis,
                         capture_exception: quiescence_policy::capture_exception(
-                            &position, &movement,
+                            position, &movement,
                         ),
                     },
                     Some(true),
@@ -933,7 +1051,7 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                 if score >= 9000 {
                     preferred = Some(movement);
                     if score >= request.upper {
-                        self.learning.record(&position, p, request.depth, preferred);
+                        self.learning.record(position, p, request.depth, preferred);
                         self.store_ordinary(query, score, preferred, true, true);
                     }
                     break;
@@ -949,25 +1067,27 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         {
             self.ordering_phase::<ALLOW_IIO>(node, history, request, previous, map, checked, 0)?;
         }
-        let mut best = effective_lower;
         let mut lower = request.lower;
-        // Main extensions depend on the complete inventory, whose contents do
-        // not change when an ordering phase permutes its unconsumed suffix.
-        let main_extensions = Extensions::new(
-            &position,
-            self.candidates[p].as_slice(),
-            previous.position,
-            previous.movement,
-            request.previous_extension,
-            checked,
-        );
+        // A prepared head or reduced list already proved both inventory-dependent facts
+        // (sole move and unique recapture) for the entire continuation.
+        let main_extensions = prepared.unwrap_or_else(|| {
+            Extensions::new(
+                position,
+                self.candidates[p].as_slice(),
+                previous.position,
+                previous.movement,
+                request.previous_extension,
+                checked,
+                coherent_geometry,
+            )
+        });
         let mut index = 0;
         while index < count {
             let movement = self.candidates[p].moves[index];
             if DIAGNOSTICS {
                 self.stats.examined += 1;
             }
-            let fresh = main_extensions.for_move(&position, movement);
+            let fresh = main_extensions.for_move(position, movement);
             let accumulated = self.extension_flags[p][index] | fresh;
             if DIAGNOSTICS && accumulated != fresh {
                 self.stats.accumulated_extension_uses += 1;
@@ -977,22 +1097,21 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
             let mut child_checked = None;
             let estimate = if depth <= 0 {
                 let checking = if movement.kind() == MoveKind::Ordinary {
-                    let projected = position.attack_view().projected(&position, movement);
-                    let king = position.piece_squares(position.side.opponent(), PieceKind::King)[0];
-                    let checking = projected.attacked(king, position.side);
+                    let checking = checks.ordinary(position, movement);
                     child_checked = Some(checking);
                     checking
                 } else {
                     false
                 };
-                Some(policy::frontier_estimate(
-                    &position,
+                Some(policy::estimate_using(
+                    position,
                     &self.evaluator.root,
                     movement,
                     checking,
                     evaluation.score,
                     node.retained.positional,
                     node.retained.pawn_progress,
+                    coherent_geometry.then_some(&mut self.evaluator.material),
                 ))
             } else {
                 None
@@ -1003,7 +1122,18 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                 }
                 estimate.unwrap()
             } else {
-                let mut child = node.child(&self.evaluator.root, movement);
+                if request.depth > 1 {
+                    // At positive child depth there is no frontier skip.
+                    // Fetch the next sibling while visiting this child.
+                    if index + 1 < count {
+                        self.remembered.as_ref().unwrap()
+                            .prefetch_move(position, self.candidates[p].moves[index + 1]);
+                    }
+                } else if depth > 0 {
+                    self.remembered.as_ref().unwrap().prefetch_move(position, movement);
+                }
+                let mut child = *node;
+                self.advance_frame(&mut child, movement);
                 let inherited = child.retained;
                 let predecessor = Predecessor {
                     movement: Some(movement),
@@ -1033,7 +1163,7 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                 if DIAGNOSTICS {
                     self.stats.children += 1;
                 }
-                let returned = self.visit_ordinary_impl::<ALLOW_IIO>(&mut child, history, child_request, predecessor);
+                let returned = self.ordinary_path::<ALLOW_IIO, TRUSTED>(&mut child, history, child_request, predecessor);
                 let returned = match returned {
                     Ok(value) => Ok(-value),
                     Err(stop) => Err(stop),
@@ -1046,7 +1176,7 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                                 self.stats.refreshed_scout_retries += 1;
                             }
                         }
-                        self.visit_ordinary_impl::<ALLOW_IIO>(
+                        self.ordinary_path::<ALLOW_IIO, TRUSTED>(
                             &mut child,
                             history,
                             Request {
@@ -1090,6 +1220,15 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                 break;
             }
             index += 1;
+            if index == 1 && deferred {
+                // No cutoff. Restore the original complete ordering, including
+                // the first entry because it affects gap-six tie ordering.
+                movegen::generate_known(position, &mut self.candidates[p], false);
+                self.order_inventory(position, map, p, None, true);
+                count = self.candidates[p].len;
+                debug_assert_eq!(movement, self.candidates[p].moves[0]);
+                self.extension_flags[p][1..count].fill(0);
+            }
             if index == 1 && index < count && request.depth >= 5 && remembered.bound == Bound::Lower
             {
                 self.ordering_phase::<ALLOW_IIO>(node, history, request, previous, map, checked, 1)?;
@@ -1097,10 +1236,30 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         }
         best = best.min(effective_upper);
         if best > request.lower {
-            self.learning.record(&position, p, request.depth, preferred);
+            self.learning.record(position, p, request.depth, preferred);
         }
         self.store_ordinary(query, best, preferred, quiet_checked, true);
         Ok(best)
+    }
+
+    fn order_inventory(
+        &mut self,
+        position: &Position,
+        map: &Influence,
+        p: usize,
+        hint: Option<Move>,
+        coherent_geometry: bool,
+    ) {
+        if coherent_geometry {
+            let rank = quiet::Ranking::new(position, &self.evaluator.root, map, p, &self.learning, hint);
+            tactical::order_by(&mut self.candidates[p], &mut self.ordering, |movement| {
+                rank.score(position, movement)
+            });
+        } else {
+            tactical::order_by(&mut self.candidates[p], &mut self.ordering, |movement| {
+                policy::priority(position, &self.evaluator.root, map, &self.learning, p, hint, movement)
+            });
+        }
     }
 
     fn ordering_phase<const ALLOW_IIO: bool>(
@@ -1127,6 +1286,17 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
         let target = p as i32 + request.depth;
         let position = &node.position;
         let count = self.candidates[p].len;
+        // Each shallow pass permutes just this suffix. Its length and
+        // destination multiplicities are unchanged across all passes.
+        let extensions = Extensions::new(
+            position,
+            &self.candidates[p].moves[start..count],
+            previous.position,
+            previous.movement,
+            request.previous_extension,
+            checked,
+            self.geometry_permission(),
+        );
         for offset in (2..=20).rev().step_by(2) {
             let shallow_target = target - offset;
             if shallow_target < p as i32 + 2 {
@@ -1135,14 +1305,6 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
             if DIAGNOSTICS {
                 self.stats.iio_passes += 1;
             }
-            let extensions = Extensions::new(
-                position,
-                &self.candidates[p].moves[start..count],
-                previous.position,
-                previous.movement,
-                request.previous_extension,
-                checked,
-            );
             let mut best = -10000;
             for index in start..count {
                 let movement = self.candidates[p].moves[index];
@@ -1155,7 +1317,15 @@ impl<const DIAGNOSTICS: bool, H: crate::host::Host> Search<DIAGNOSTICS, H> {
                     self.stats.accumulated_extension_uses += 1;
                 }
                 self.extension_flags[p][index] = accumulated;
-                let mut child = node.child(&self.evaluator.root, movement);
+                if index == start {
+                    self.remembered.as_ref().unwrap().prefetch_move(position, movement);
+                }
+                if index + 1 < count {
+                    self.remembered.as_ref().unwrap()
+                        .prefetch_move(position, self.candidates[p].moves[index + 1]);
+                }
+                let mut child = *node;
+                self.advance_frame(&mut child, movement);
                 history.push(&child.position, Some(movement));
                 if DIAGNOSTICS {
                     self.stats.iio_children += 1;

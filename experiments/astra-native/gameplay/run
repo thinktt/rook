@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+dir="$(dirname "$(realpath "$0")")"
+test ! -e "$dir/../STOP" || { echo 'campaign STOP' >&2; exit 1; }
+exec taskset -c 0-5,8-13 /usr/bin/python3 -I -B "$dir/driver.py" "$@"
